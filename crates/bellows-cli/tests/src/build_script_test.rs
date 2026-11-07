@@ -30,6 +30,15 @@ fn trees_round_trip_and_reject_escapes() {
 }
 
 #[test]
+fn only_bellows_build_scripts_zero_turns_the_launcher_off() {
+    // The caller's environment decides for live builds; the decision itself is pure, so this never reads it.
+    assert!(!build_scripts_enabled(Some("0")));
+    assert!(build_scripts_enabled(None));
+    assert!(build_scripts_enabled(Some("1")));
+    assert!(build_scripts_enabled(Some("")));
+}
+
+#[test]
 fn launchers_are_private_copies_and_removed_before_recompiling() {
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("build_script_build-abc");
@@ -41,7 +50,7 @@ fn launchers_are_private_copies_and_removed_before_recompiling() {
         .unwrap()
         .set_modified(old)
         .unwrap();
-    install_launcher(temp.path(), "build_script_build-abc").unwrap();
+    install_launcher_always(temp.path(), "build_script_build-abc").unwrap();
     assert_eq!(fs::metadata(&script).unwrap().modified().unwrap(), old);
     // Writing through the installed launcher must not touch this
     // process's executable (an in-place linker write).
