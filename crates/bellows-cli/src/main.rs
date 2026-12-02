@@ -3594,7 +3594,15 @@ fn is_relevant_environment_name(name: &str) -> bool {
     // build at a time in front of Cargo. It marks everything inside a hold
     // with the holder's label, by default the name of the folder Cargo was
     // started in, so keying it gave every checkout folder a cache of its own.
+    //
+    // CARGO_INCREMENTAL and CARGO_BUILD_INCREMENTAL (build.incremental) turn
+    // incremental on for Cargo's local units only, and reach the compiler only
+    // as `-C incremental=`, which a compile's key holds as `-Cincremental`: an
+    // incremental result and a plain one never share a key either way. Keyed
+    // by name, an incremental build missed every dependency and build-script
+    // run (Manifold's build host, run_incremental, 2026-11-28).
     const EXCLUDED_CARGO_CONTROL: &[&str] = &[
+        "CARGO_BUILD_INCREMENTAL",
         "CARGO_BUILD_JOBS",
         "CARGO_HOLD_ACTIVE",
         "CARGO_HOLD_LABEL",
