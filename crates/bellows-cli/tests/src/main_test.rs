@@ -1459,6 +1459,46 @@ fn compile_keys_leave_out_the_shell_but_build_scripts_keep_it() {
 }
 
 #[test]
+fn cargos_incremental_switches_never_reach_a_key() {
+    // CARGO_INCREMENTAL and CARGO_BUILD_INCREMENTAL (build.incremental) reach
+    // rustc only as `-C incremental=`, which Cargo passes for its local units
+    // alone and the key holds as `-Cincremental`. Keyed by name as well, an
+    // incremental build missed every dependency and build-script run another
+    // build had stored (Manifold's build host, run_incremental, 2026-11-28).
+    for name in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+    }
+    let normalizer = PathNormalizer::new(Vec::new());
+    let vars = |incremental: &[(&str, &str)]| {
+        let mut vars = vec![("RUSTFLAGS".to_string(), "-Dwarnings".to_string())];
+        vars.extend(
+            incremental
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+        vars
+    };
+    let plain = relevant_environment_of(vars(&[]), &normalizer, false);
+    for incremental in [
+        &[("CARGO_BUILD_INCREMENTAL", "true")][..],
+        &[("CARGO_INCREMENTAL", "1")],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+        ],
+    ] {
+        // A build-script run's environment and a compile's are the same.
+        let set = relevant_environment_of(vars(incremental), &normalizer, false);
+        assert_eq!(set, plain, "{incremental:?}");
+        assert_eq!(
+            without_shell(set, &PathUse::None),
+            without_shell(plain.clone(), &PathUse::None),
+            "{incremental:?}"
+        );
+    }
+}
+
+#[test]
 fn windows_keys_each_variable_in_one_spelling() {
     let normalizer = PathNormalizer::new(Vec::new());
     let vars = || {

@@ -1621,6 +1621,74 @@ fn an_incremental_result_and_a_non_incremental_one_never_stand_in_for_each_other
     );
 }
 
+/// Cargo builds only its local units incremental, so an incremental build's
+/// dependencies are the same compiles as a non-incremental build's. Turned on
+/// by either of Cargo's switches (`CARGO_INCREMENTAL`, or build.incremental
+/// as `CARGO_BUILD_INCREMENTAL`), the build restores them; its own crate,
+/// compiled with `-C incremental=`, stays keyed apart.
+#[cfg(unix)]
+#[test]
+fn an_incremental_build_restores_its_dependencies_whichever_switch_turns_it_on() {
+    let mut f = Fixture::new("", "fn main() { println!(\"{}\", dep::value()); }");
+    depend_on_registry_package(&f);
+    f.lock();
+    // Unpack the package into Cargo's home before the measured builds, as a
+    // build host's prepare step does, so the first measured build does not
+    // compile sources written moments before.
+    checked(
+        f.command("cargo")
+            .args(["build", "--release", "--offline", "--target-dir"])
+            .arg(f.temp.path().join("unpack-target")),
+    );
+    let build = |f: &Fixture, incremental: &[(&str, &str)]| {
+        let mut command = f.local();
+        command.args(["cargo", "build", "--release", "--offline"]);
+        for (name, value) in incremental {
+            command.env(name, value);
+        }
+        checked(&mut command)
+    };
+    let plain = build(&f, &[]);
+    assert_eq!(
+        decisions(&plain, "dep"),
+        ["CACHE MISS"],
+        "{}",
+        stderr(&plain)
+    );
+
+    // build.incremental: the dependency is restored; the crate itself is
+    // compiled incrementally, and no non-incremental result stands in for it.
+    second_checkout(&mut f, "build.incremental checkout");
+    let output = build(&f, &[("CARGO_BUILD_INCREMENTAL", "true")]);
+    let log = stderr(&output);
+    assert_eq!(decisions(&output, "dep"), ["LOCAL HIT"], "{log}");
+    let own = decisions(&output, "fixture");
+    assert!(
+        !own.is_empty() && !own.iter().any(|d| d.contains("HIT")),
+        "{log}"
+    );
+    let sessions = f.workspace.join("target/release/incremental");
+    assert!(
+        fs::read_dir(&sessions).is_ok_and(|mut entries| entries.next().is_some()),
+        "no incremental session in {}: {log}",
+        sessions.display()
+    );
+    assert_eq!(f.value("target"), "7");
+
+    // CARGO_INCREMENTAL: the dependency again, and the crate's incremental
+    // result from the build above, since both switches make the same compile.
+    second_checkout(&mut f, "CARGO_INCREMENTAL checkout");
+    let output = build(&f, &[("CARGO_INCREMENTAL", "1")]);
+    let log = stderr(&output);
+    assert_eq!(decisions(&output, "dep"), ["LOCAL HIT"], "{log}");
+    assert_eq!(
+        decisions(&output, "fixture"),
+        ["LOCAL HIT", "LOCAL HIT"],
+        "{log}"
+    );
+    assert_eq!(f.value("target"), "7");
+}
+
 #[test]
 fn proc_macro_consumers_share_across_checkouts() {
     let mut f = Fixture::new(
@@ -3489,4 +3557,68 @@ fn the_same_compile_under_another_hold_label_is_a_hit() {
     );
     assert!(!log.contains("CARGO_HOLD"), "{log}");
     assert_eq!(f.value("target"), "42");
+}
+
+/// Serves the package `dep` 0.1.0 from a local registry at `<temp>/registry`
+/// and makes the fixture's binary depend on it, with line tables so its
+/// library records the directory it was compiled in. Cargo unpacks the
+/// package into the `registry/src` of whichever home it is given, and runs
+/// rustc in the unpacked directory, as for any crates.io package.
+#[cfg(unix)]
+fn depend_on_registry_package(f: &Fixture) {
+    let source = f.temp.path().join("dep-source");
+    write_files(
+        &source,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname=\"dep\"\nversion=\"0.1.0\"\nedition=\"2024\"\ndescription=\"fixture\"\nlicense=\"MIT\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod inner;\npub fn value() -> u32 { inner::value() }\npub fn here() -> &'static str { file!() }\n",
+            ),
+            ("src/inner.rs", "pub fn value() -> u32 { 7 }\n"),
+        ],
+    );
+    checked(f.command("cargo").current_dir(&source).args([
+        "package",
+        "--offline",
+        "--no-verify",
+        "--allow-dirty",
+    ]));
+    let registry = f.temp.path().join("registry");
+    let packaged = registry.join("dep-0.1.0.crate");
+    fs::create_dir_all(registry.join("index/3/d")).unwrap();
+    fs::copy(source.join("target/package/dep-0.1.0.crate"), &packaged).unwrap();
+    let sum = checked(f.command("sha256sum").arg(&packaged));
+    let sum = String::from_utf8(sum.stdout).unwrap();
+    let cksum = sum.split_whitespace().next().unwrap();
+    fs::write(
+        registry.join("index/3/d/dep"),
+        format!(
+            "{{\"name\":\"dep\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{cksum}\",\"features\":{{}},\"yanked\":false}}\n"
+        ),
+    )
+    .unwrap();
+    write_files(
+        &f.workspace,
+        &[(
+            ".cargo/config.toml",
+            &format!(
+                "[source.crates-io]\nreplace-with = \"fixture-registry\"\n[source.fixture-registry]\nlocal-registry = \"{}\"\n",
+                registry.display()
+            ),
+        )],
+    );
+    let manifest = f.workspace.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        text.replace(
+            "[workspace]",
+            "[dependencies]\ndep = \"0.1.0\"\n[profile.release]\ndebug = \"line-tables-only\"\n[workspace]",
+        ),
+    )
+    .unwrap();
 }
