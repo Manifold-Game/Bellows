@@ -85,6 +85,13 @@ of its summary. Without it, a store that has reached 20 GiB says so after each
 build (`BELLOWS_MAX_MB=0` keeps it unbounded, quietly). See
 [local builds](docs/local-builds.md#a-budget-that-enforces-itself).
 
+Restores and stores share disk blocks with the store where the filesystem
+can clone them (a Windows Dev Drive or other ReFS volume, Btrfs, XFS), so a
+cache hit takes no space of its own; elsewhere outputs are copied. Cargo
+never deletes the copies a toolchain update or dependency bump supersedes;
+`bellows sweep target` does, keeping everything the newest build of each
+crate needs (see [disk space](docs/local-builds.md#disk-space-shared-blocks-and-sweeping)).
+
 Results that embed a checkout path can only be reused from that checkout.
 Every local collection evicts those whose checkout has been deleted (a
 finished git worktree, say), whatever the budget, and reports them as their
@@ -243,6 +250,7 @@ still use consistent checkout layouts for the best hit rate.
 | `bellows remote run` | Schedule the same declared action on an authenticated executor |
 | `bellows analyze snapshot/compare` | Explain advisory source/API and downstream impact |
 | `bellows gc [--local] [--dry-run]` | Evict least recently used records and their unreferenced blobs to a storage budget |
+| `bellows sweep <target>... [--dry-run]` | Delete compiled units Cargo has superseded, and stale incremental sessions, from target directories |
 | `bellowsd` | Run the durable HTTP CAS/action-cache service |
 
 Configuration is available as flags or `BELLOWS_SERVER`, `BELLOWS_AUTH_TOKEN`,
@@ -256,7 +264,8 @@ to 600,000 ms. `BELLOWS_FETCH_CONCURRENCY` (default 16) bounds one wrapper's
 parallel blob requests; `BELLOWS_RELAY`, `BELLOWS_RELAY_UPLOADS`,
 `BELLOWS_RELAY_SPOOL_MB` and `BELLOWS_RELAY_DRAIN_SECS` configure the relay.
 `BELLOWS_MAX_MB` (and `BELLOWS_MAX_EXECUTABLE_MB`) set the budget wrapped
-builds hold each local store to.
+builds hold each local store to. `BELLOWS_CLONE=0` copies outputs into and out of
+the local store instead of sharing their blocks.
 
 Terminal output uses aligned, Cargo-style status labels and semantic color.
 Color is automatic for interactive terminals and supported CI providers,
