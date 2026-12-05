@@ -167,10 +167,16 @@ pub fn sweep(target: &Path, options: Options) -> Result<Report> {
         dry_run: options.dry_run,
         report: &mut report,
     };
-    let mut live = vec![BTreeSet::<&str>::new(); profiles.len()];
+    // When each kept unit, and the latest unit of each crate, was built.
+    let mut live = vec![BTreeMap::<&str, SystemTime>::new(); profiles.len()];
+    let mut crates = vec![BTreeMap::<String, SystemTime>::new(); profiles.len()];
     for (unit, kept) in units.iter().zip(&keep) {
+        let latest = crates[unit.profile]
+            .entry(unit.package.replace('-', "_"))
+            .or_insert(unit.written);
+        *latest = (*latest).max(unit.written);
         if *kept {
-            live[unit.profile].insert(unit.hash.as_str());
+            live[unit.profile].insert(unit.hash.as_str(), unit.written);
             continue;
         }
         let profile = &profiles[unit.profile].dir;
@@ -225,6 +231,7 @@ pub fn sweep(target: &Path, options: Options) -> Result<Report> {
         sweep_incremental(
             &profile.dir.join("incremental"),
             &live[index],
+            &crates[index],
             &known,
             options.grace,
             now,
@@ -510,10 +517,14 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<fs::DirEntry>> {
 
 /// Bellows gives each unit's incremental session its own directory,
 /// `<crate>-bellows-<hash>`; rustc's own are `<crate>-<id>`. Each holds
-/// sessions `s-<...>` with a `.lock` file beside each.
+/// sessions `s-<...>` with a `.lock` file beside each. A directory goes with
+/// its unit, and when its unit (or, for rustc's, its crate) has been built
+/// since without it for the grace period: the profile no longer compiles
+/// incrementally, or Bellows restored the unit instead.
 fn sweep_incremental(
     dir: &Path,
-    live: &BTreeSet<&str>,
+    live: &BTreeMap<&str, SystemTime>,
+    crates: &BTreeMap<String, SystemTime>,
     known: &BTreeSet<&str>,
     grace: Duration,
     now: SystemTime,
@@ -530,8 +541,12 @@ fn sweep_incremental(
             .rsplit_once("-bellows-")
             .filter(|(_, hash)| is_unit_hash(hash))
         {
-            let orphan = !known.contains(hash) && newest + grace < now;
-            if (known.contains(hash) && !live.contains(hash)) || orphan {
+            let unused = match live.get(hash) {
+                Some(built) => newest + grace < *built,
+                // The unit went (or never had a fingerprint: once stale).
+                None => known.contains(hash) || newest + grace < now,
+            };
+            if unused {
                 remover.remove(&entry.path())?;
                 remover.report.incremental_removed += 1;
             } else {
@@ -544,10 +559,13 @@ fn sweep_incremental(
                 .push((entry.path(), newest));
         }
     }
-    for dirs in native.values() {
+    for (crate_name, dirs) in &native {
         let newest = dirs.iter().map(|(_, time)| *time).max();
+        let built = crates.get(crate_name).copied();
         for (path, time) in dirs {
-            if newest.is_some_and(|newest| *time + grace < newest) {
+            let superseded = newest.is_some_and(|newest| *time + grace < newest);
+            let unused = built.is_some_and(|built| *time + grace < built);
+            if superseded || unused {
                 remover.remove(path)?;
                 remover.report.incremental_removed += 1;
             } else {

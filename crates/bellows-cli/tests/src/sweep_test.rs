@@ -335,7 +335,16 @@ fn incremental_directories_keep_their_newest_session() {
     let dead = session("app-bellows-00000000000000d1", "s-x-abc", now - 10 * DAY);
     let native_old = session("bar-1abc", "s-y-abc", now - 10 * DAY);
     let native_new = session("bar-2def", "s-z-def", now - HOUR);
+    // `left` was last built a day ago, nine days after its session: it no
+    // longer compiles incrementally (or was restored), so the session goes.
+    let unused = session("left-bellows-00000000000000c2", "s-u-abc", now - 10 * DAY);
+    // rustc's own directory for a crate built since without it.
+    let native_unused = session("shared-3ghi", "s-v-abc", now - 30 * DAY);
+    let native_used = session("win-4jkl", "s-w-abc", now - HOUR);
     target.sweep(DAY);
+    assert!(!unused.parent().unwrap().exists());
+    assert!(!native_unused.parent().unwrap().exists());
+    assert!(native_used.exists());
     assert!(!old_session.exists());
     assert!(!incremental.join(live).join("s-old-abc.lock").exists());
     assert!(working.exists(), "a session in progress stays");
