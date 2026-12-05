@@ -3070,9 +3070,12 @@ fn normalized_compiler_arguments(
     let mut path_value = false;
     let mut skip_next = false;
     for (index, arg) in invocation.args.iter().enumerate() {
-        // The incremental session directory is scratch state, not an input:
-        // incremental and non-incremental compiles of the same crate share
-        // one identity (see the incremental policy in compile_and_capture).
+        // The incremental session directory is scratch state, not an input,
+        // so its path stays out of the key. Whether the compile is
+        // incremental goes in: rustc then splits code into more codegen units
+        // and may reuse session state, so an incremental result must never
+        // be restored into a non-incremental build (a gate that builds like
+        // CI) or the other way round.
         if std::mem::take(&mut skip_next) {
             continue;
         }
@@ -3082,10 +3085,12 @@ fn normalized_compiler_arguments(
                 .get(index + 1)
                 .is_some_and(|value| value.starts_with("incremental="))
         {
+            normalized.push("-Cincremental".to_owned());
             skip_next = true;
             continue;
         }
         if arg.starts_with("-Cincremental=") {
+            normalized.push("-Cincremental".to_owned());
             continue;
         }
         // Terminal width only reflows rendered diagnostics. It is checked

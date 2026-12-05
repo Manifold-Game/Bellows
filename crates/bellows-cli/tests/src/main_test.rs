@@ -909,7 +909,12 @@ fn target_naming_follows_the_triple() {
 }
 
 #[test]
-fn incremental_invocations_share_the_non_incremental_identity() {
+fn incremental_invocations_share_one_identity_apart_from_non_incremental_ones() {
+    // The session path is scratch state, so every incremental compile of
+    // a crate shares one identity; whether a compile is incremental is
+    // not, so an incremental result never stands in for a
+    // non-incremental one (a gate that builds like CI restored results a
+    // fast-tier incremental probe had published, 2026-10-25).
     let temp = tempfile::tempdir().unwrap();
     let emit = ["--crate-type=rlib", "--emit=dep-info,link"];
     let plain = analyze_with(temp.path(), &emit).unwrap();
@@ -921,9 +926,20 @@ fn incremental_invocations_share_the_non_incremental_identity() {
     let joined = analyze_with(temp.path(), &[emit[0], emit[1], "-Cincremental=/y/incr"]).unwrap();
     assert_eq!(spaced.incremental, Some(PathBuf::from("/x/incr")));
     let normalizer = PathNormalizer::new(vec![]);
-    let args = normalized_compiler_arguments(&plain, &normalizer);
-    assert_eq!(normalized_compiler_arguments(&spaced, &normalizer), args);
-    assert_eq!(normalized_compiler_arguments(&joined, &normalizer), args);
+    let incremental = normalized_compiler_arguments(&spaced, &normalizer);
+    assert_eq!(
+        normalized_compiler_arguments(&joined, &normalizer),
+        incremental
+    );
+    assert_ne!(
+        normalized_compiler_arguments(&plain, &normalizer),
+        incremental
+    );
+    assert!(
+        !incremental
+            .iter()
+            .any(|arg| arg.contains("incr=") || arg.contains("/incr"))
+    );
 }
 
 #[test]
