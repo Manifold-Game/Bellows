@@ -199,6 +199,175 @@ fn explicit_target_directories_share_verified_library_outputs() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
 }
 
+/// Every blob in a local cache directory still hashes to its name.
+fn assert_store_intact(cache: &Path) {
+    let mut checked = 0;
+    for shard in fs::read_dir(cache.join("store-v6").join("blobs")).unwrap() {
+        for blob in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let blob = blob.unwrap();
+            let name = blob.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".tmp-") {
+                continue;
+            }
+            assert_eq!(bellows_core::digest_file(&blob.path()).unwrap(), name);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the store holds blobs");
+}
+
+/// Overwrites the start of every library a build left in `target`, in
+/// place, as a later compile rewriting its outputs would.
+fn rewrite_libraries_in_place(target: &Path) -> usize {
+    use std::io::Write;
+    let mut rewritten = 0;
+    for entry in fs::read_dir(target.join("release").join("deps")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".tmp-"),
+            "a staged output was left: {name}"
+        );
+        if name.ends_with(".rlib") || name.ends_with(".rmeta") {
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(b"rewritten in place").unwrap();
+            rewritten += 1;
+        }
+    }
+    rewritten
+}
+
+#[test]
+fn outputs_shared_with_the_store_are_rewritten_without_changing_it() {
+    // Stored outputs and restored ones share blocks with the store's blobs
+    // where the filesystem clones (a Dev Drive, Btrfs, XFS); elsewhere they
+    // are copies. Either way, rewriting them must leave every blob whole.
+    let f = Fixture::new(
+        "pub fn value() -> u32 { 42 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    let first = f.temp.path().join("first");
+    let second = f.temp.path().join("second");
+    let third = f.temp.path().join("third");
+    checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", &first),
+    );
+    let restored = checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", &second),
+    );
+    assert!(
+        stderr(&restored).contains("LOCAL HIT"),
+        "{}",
+        stderr(&restored)
+    );
+    assert!(rewrite_libraries_in_place(&first) > 0);
+    assert!(rewrite_libraries_in_place(&second) > 0);
+    assert_store_intact(&f.cache);
+    let again = checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", &third),
+    );
+    assert!(stderr(&again).contains("LOCAL HIT"), "{}", stderr(&again));
+    let output = checked(
+        &mut f.command(
+            third
+                .join("release")
+                .join(format!("fixture{}", std::env::consts::EXE_SUFFIX)),
+        ),
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+}
+
+#[test]
+fn a_sweep_removes_superseded_units_and_the_next_build_compiles_nothing() {
+    let f = Fixture::new(
+        "pub fn value() -> u32 { helper::value() }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    let helper = |version: &str| {
+        write_files(
+            &f.workspace.join("helper"),
+            &[
+                (
+                    "Cargo.toml",
+                    &format!(
+                        "[package]
+name=\"helper\"
+version=\"{version}\"
+edition=\"2024\"
+"
+                    ),
+                ),
+                ("src/lib.rs", "pub fn value() -> u32 { 42 }"),
+            ],
+        );
+        fs::write(
+            f.workspace.join("Cargo.toml"),
+            format!(
+                "[package]
+name=\"fixture\"
+version=\"0.1.0\"
+edition=\"2024\"
+                 [dependencies]
+helper={{path=\"helper\",version=\"{version}\"}}
+[workspace]
+"
+            ),
+        )
+        .unwrap();
+    };
+    let build = || checked(f.command("cargo").args(["build", "--offline"]));
+    helper("0.1.0");
+    build();
+    settle();
+    // A new version of a dependency: Cargo builds new copies of it and of
+    // everything above it, and keeps the old ones.
+    helper("0.2.0");
+    build();
+    let deps = f.workspace.join("target/debug/deps");
+    let rlibs = || {
+        fs::read_dir(&deps)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("libhelper-") && name.ends_with(".rlib")
+            })
+            .count()
+    };
+    assert_eq!(rlibs(), 2);
+    let swept = checked(
+        f.command(BELLOWS)
+            .args(["sweep", "--grace-hours", "0", "--json"])
+            .arg(f.workspace.join("target")),
+    );
+    let reports: Value = serde_json::from_slice(&swept.stdout).unwrap();
+    assert!(
+        reports[0]["units_removed"].as_u64().unwrap() >= 2,
+        "{reports}"
+    );
+    assert_eq!(rlibs(), 1);
+    let again = build();
+    assert!(
+        !stderr(&again).contains("Compiling"),
+        "the sweep removed something the build needs: {}",
+        stderr(&again)
+    );
+    let output = checked(
+        &mut f.command(
+            f.workspace
+                .join("target/debug")
+                .join(format!("fixture{}", std::env::consts::EXE_SUFFIX)),
+        ),
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+}
+
 #[test]
 fn cargo_from_a_subdirectory_resolves_compiler_inputs_in_cargos_working_directory() {
     let f = Fixture::new("pub fn value() -> u32 { 42 }", "fn main() {}");

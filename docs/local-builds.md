@@ -186,6 +186,93 @@ export BELLOWS_MAX_MB=100000   # mebibytes, for each local store
 private store. Set `BELLOWS_STATE_DIR` to one directory for the machine to
 share a single store, and one budget, between checkouts.
 
+## Disk space: shared blocks and sweeping
+
+### Shared blocks
+
+A compiler result restored from a local store is cloned out of the store,
+and a freshly compiled output is cloned into it, wherever the filesystem
+can clone between the two paths: ReFS (including a Windows Dev Drive),
+Btrfs, XFS and other Linux filesystems with `FICLONE`. A clone shares the
+blob's disk blocks copy-on-write, so a restored library, test binary or
+program database takes no space of its own, however many target
+directories hold it, until it is rewritten. Keep the state directory
+(`BELLOWS_STATE_DIR`) on the same volume as your checkouts to get this:
+across volumes, and on NTFS, ext4 or tmpfs, outputs are copied as before.
+`BELLOWS_CLONE=0` always copies.
+
+Clones are not hard links. When Cargo or rustc later rewrites an output in
+place, the rewritten blocks become the output's own and the blob keeps its
+bytes. Every clone is hashed before it is used (a restored output before it
+is moved into place, a stored blob before it is committed), so the store's
+integrity checks are unchanged. Dep-info files, which Bellows rewrites for
+each checkout, and the packed `OUT_DIR` trees of build-script runs are still
+written out. Sizes Bellows reports (`bellows stats`, budgets) are the sizes
+of the files, not the space they occupy: a store collection frees no space
+for blobs a target directory still shares.
+
+Measured on one checkout's `cargo test -p manifold-physics --no-run` (208
+crates; 3.0 GiB of target directory, 1.9 GiB of it restorable), with the
+store on the same volume. A cold build fills one target directory and the
+store; a restore fills a second, empty target directory from the store:
+
+| Volume | Step | Copied (`BELLOWS_CLONE=0`) | Cloned |
+|---|---|---|---|
+| ReFS Dev Drive (Windows 11) | cold build | 4.4 GiB | 3.1 GiB |
+| ReFS Dev Drive (Windows 11) | restore | 1.6 GiB | 0.35 GiB |
+| Btrfs, zstd (Linux) | cold build | 4.8 GiB | 2.3 GiB |
+| Btrfs, zstd (Linux) | restore | 1.7 GiB | 1.5 MiB |
+
+The ReFS figures are the volume's free space before and after each step
+(other builds wrote to it meanwhile, about 0.1 GiB either way); 1.4 of the
+restored 1.9 GiB was checked to occupy the store blobs' own clusters. The
+Btrfs figures are `btrfs filesystem du` exclusive and shared extents.
+
+### Sweeping target directories
+
+Cargo never deletes a unit it stops using. Every toolchain update,
+dependency bump, feature change or `RUSTFLAGS` change builds new copies
+beside the old ones, and a long-lived target directory ends up holding
+several copies of most crates. `bellows sweep` deletes the superseded ones:
+
+```bash
+bellows sweep target                    # one or more target directories
+bellows sweep --dry-run --verbose target
+bellows sweep --json ~/src/*/target
+```
+
+For each profile it reads Cargo's fingerprints. Units that build the same
+crate the same way (target kind, source, profile, platform and features)
+replace one another; the newest one stays, with everything it depends on,
+and so does any unit built no more than `--grace-hours` (default 24) before
+its replacement. Everything else goes: the unit's `deps/` and `examples/`
+files, its fingerprint, its `build/` directory and its Bellows incremental
+session. An incremental directory goes too once its crate has been built
+without it for the grace period (Bellows restored the crate, or the profile
+stopped compiling incrementally); the rest keep only their newest session.
+Losing an incremental session never makes a fresh unit rebuild; the crate's
+next edit just compiles it from scratch.
+
+- Cargo writes nothing for a unit it finds fresh, so when a unit was built is
+  the only record of its use. Two commands that build a crate two ways (a
+  `-p` subset and `--workspace` unify features differently) keep both while
+  each is rebuilt within the grace period of the other. Past it the older
+  one goes, and that command builds it again: from the Bellows cache, which
+  with shared blocks costs a clone.
+- A target directory a build is using is skipped: the sweep takes Cargo's
+  own locks on every profile first. A fingerprint it cannot read (a Cargo
+  version with another format) stops the sweep of that directory before
+  anything is removed.
+- The sizes it reports are of the files removed; with shared blocks, the
+  space freed can be less.
+
+On a long-lived engine target directory, rebuilt across many merges (four
+profiles, 7,688 units), a sweep took about 18 seconds and removed 370 units, 951 files and 348 incremental directories: 50.2 GiB of
+files, 25.6 GiB of disk (the rest shared blocks with other directories).
+Rebuilding with the same commands afterwards compiled nothing. Run it from a
+scheduled task or after merging: it is not run after builds, because a build
+cannot tell it which fresh units it used.
+
 ## Declared local actions
 
 `bellows action run --local` uses the same sandbox and correctness boundary as

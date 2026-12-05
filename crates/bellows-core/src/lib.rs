@@ -1,6 +1,8 @@
+pub mod clone;
 pub mod execution;
 mod gc;
 
+pub use clone::{CopyMethod, clone_or_copy};
 pub use gc::GcOptions;
 
 use anyhow::{Context, Result, bail};
@@ -67,8 +69,11 @@ fn hash_key_field(hasher: &mut blake3::Hasher, name: &str, bytes: &[u8]) {
 }
 
 pub fn digest_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(digest_bytes(&bytes))
+    let mut hasher = blake3::Hasher::new();
+    fs::File::open(path)
+        .and_then(|file| hasher.update_reader(file).map(|_| ()))
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 pub fn now_ms() -> u64 {
@@ -1036,6 +1041,45 @@ impl Store {
         self.commit_blob(expected, &temp)
     }
 
+    /// Stores the file at `source` as blob `expected`, sharing its disk
+    /// blocks where the store's filesystem can clone them (see
+    /// [`clone_or_copy`]). The stored copy is hashed: a source that no
+    /// longer matches `expected` (changed after the caller read it) is an
+    /// error and stores nothing. Writing to `source` later never changes the
+    /// blob. Returns what [`Store::commit_blob`] returns.
+    pub fn put_blob_file(&self, expected: &str, source: &Path) -> Result<bool> {
+        let temp = self.blob_temp_path(expected)?;
+        clone_or_copy(source, &temp)
+            .with_context(|| format!("copy {} into the store", source.display()))?;
+        match digest_file(&temp) {
+            Ok(actual) if actual == expected => self.commit_blob(expected, &temp),
+            outcome => {
+                let _ = fs::remove_file(&temp);
+                let actual = outcome?;
+                bail!("blob digest mismatch: expected {expected}, got {actual}")
+            }
+        }
+    }
+
+    /// Writes blob `digest` to `destination`, which must not exist, sharing
+    /// the store's blocks where the filesystem can, and verifies what was
+    /// written: a corrupt blob is an error, like [`Store::read_blob`]. The
+    /// result has the current time and default permissions, as a newly
+    /// written file does. On error `destination` is removed.
+    pub fn copy_blob_to(&self, digest: &str, destination: &Path) -> Result<CopyMethod> {
+        let path = self.blob_path(digest)?;
+        let method =
+            clone_or_copy(&path, destination).with_context(|| format!("read blob {digest}"))?;
+        match digest_file(destination) {
+            Ok(actual) if actual == digest => Ok(method),
+            outcome => {
+                let _ = fs::remove_file(destination);
+                let actual = outcome?;
+                bail!("corrupt blob {digest}: content hashes to {actual}")
+            }
+        }
+    }
+
     /// A fresh temporary path beside the blob's final location, for writing
     /// it before [`Store::commit_blob`]. Orphans are collected like any other
     /// temporary file.
@@ -1468,15 +1512,21 @@ pub fn validate_declared_command(command: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+/// A fresh temporary path beside `path` (creating its directory), for
+/// writing a file before renaming it into place. Names start with `.tmp-`.
+pub fn temp_sibling(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().context("destination has no parent")?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
+    Ok(parent.join(format!(
         ".tmp-{}-{}-{}",
         std::process::id(),
         now_ms(),
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
+    )))
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = temp_sibling(path)?;
     {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -1501,7 +1551,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-fn sync_parent(path: &Path) -> Result<()> {
+/// Makes a rename into `path`'s directory durable (a no-op where the platform
+/// offers no directory sync).
+pub fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let parent = path.parent().context("destination has no parent")?;

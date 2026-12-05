@@ -177,6 +177,67 @@ fn store_rejects_corrupt_blob() {
 }
 
 #[test]
+fn a_file_is_stored_by_copy_and_verified() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("store")).unwrap();
+    let output = temp.path().join("libfixture.rlib");
+    fs::write(&output, b"compiled output").unwrap();
+    let digest = digest_bytes(b"compiled output");
+    assert!(store.put_blob_file(&digest, &output).unwrap());
+    // A second store of the same content keeps the first copy.
+    assert!(!store.put_blob_file(&digest, &output).unwrap());
+    // A later build rewriting its output in place never reaches the store.
+    fs::write(&output, b"recompiled output").unwrap();
+    assert_eq!(store.read_blob(&digest).unwrap(), b"compiled output");
+    // An output that no longer matches what was hashed stores nothing.
+    let other = digest_bytes(b"what was read");
+    assert!(
+        store
+            .put_blob_file(&other, &output)
+            .unwrap_err()
+            .to_string()
+            .contains("mismatch")
+    );
+    assert!(!store.blob_path(&other).unwrap().exists());
+    let shard = store.blob_path(&other).unwrap();
+    let leftovers = fs::read_dir(shard.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "no temporary file is left behind");
+}
+
+#[test]
+fn a_blob_is_copied_out_verified_and_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("store")).unwrap();
+    let digest = digest_bytes(b"good");
+    store.put_blob(&digest, b"good").unwrap();
+    let destination = temp.path().join("out").join("libgood.rlib");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    store.copy_blob_to(&digest, &destination).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), b"good");
+    // Rewriting the restored output leaves the blob intact.
+    fs::write(&destination, b"rewritten").unwrap();
+    assert_eq!(store.read_blob(&digest).unwrap(), b"good");
+    // The destination must be new: copying never replaces a file.
+    assert!(store.copy_blob_to(&digest, &destination).is_err());
+    assert_eq!(fs::read(&destination).unwrap(), b"rewritten");
+    // A corrupt blob is refused and leaves nothing at the destination.
+    fs::write(store.blob_path(&digest).unwrap(), b"bad").unwrap();
+    let fresh = temp.path().join("out").join("fresh.rlib");
+    assert!(
+        store
+            .copy_blob_to(&digest, &fresh)
+            .unwrap_err()
+            .to_string()
+            .contains("corrupt")
+    );
+    assert!(!fresh.exists());
+}
+
+#[test]
 fn rejects_archive_traversal_paths() {
     assert!(validate_relative_path("bin/test").is_ok());
     assert!(validate_relative_path("../escape").is_err());

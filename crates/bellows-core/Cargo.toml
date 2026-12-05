@@ -12,3 +12,9 @@ blake3.workspace = true
 fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2.186"
+
+[dev-dependencies]
+tempfile.workspace = true

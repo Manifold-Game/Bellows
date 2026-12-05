@@ -156,8 +156,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "fs2",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

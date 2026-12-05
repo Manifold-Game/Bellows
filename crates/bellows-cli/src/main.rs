@@ -5,8 +5,8 @@ use bellows_core::{
     HealthResponse, LeaseRequest, LeaseResponse, PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer,
     PinnedCheckout, PlatformIdentity, ServerStats, Store, StreamArtifact, atomic_write,
     compiler_action_key, declared_action_key, digest_bytes, now_ms, parse_dep_info, rustup_home,
-    tree_digest, validate_archive_manifest, validate_candidate_manifest, validate_declared_command,
-    validate_declared_record, validate_relative_path,
+    sync_parent, temp_sibling, tree_digest, validate_archive_manifest, validate_candidate_manifest,
+    validate_declared_command, validate_declared_record, validate_relative_path,
 };
 use clap::{Args, Parser, Subcommand};
 use reqwest::StatusCode;
@@ -31,6 +31,7 @@ mod leak;
 mod link;
 mod relay;
 mod restore;
+mod sweep;
 mod terminal;
 
 #[derive(Parser, Debug)]
@@ -134,6 +135,31 @@ enum Commands {
     Analyze {
         #[command(subcommand)]
         command: AnalyzeCommands,
+    },
+    /// Delete compiled units Cargo has superseded in target directories:
+    /// older copies of a crate left by toolchain, dependency, feature and
+    /// flag changes, and all but the newest incremental session. Keeps every
+    /// unit the newest build of each crate depends on, and anything built
+    /// within the grace period of its replacement. A target directory a
+    /// build holds is skipped.
+    Sweep {
+        /// Cargo target directories (the folder holding `debug/`, `release/`).
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
+        /// Keep a superseded unit built no more than this many hours before
+        /// its replacement, so builds alternating between two configurations
+        /// keep both.
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(0..=87_600))]
+        grace_hours: u64,
+        /// Report what would be removed without removing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print every path removed.
+        #[arg(long)]
+        verbose: bool,
+        /// Print the reports as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run a quiescent, reference-aware remote cache collection.
     Gc {
@@ -348,6 +374,16 @@ fn run_cli() -> Result<i32> {
         }
         Commands::Analyze { command } => {
             run_analysis(command)?;
+            Ok(0)
+        }
+        Commands::Sweep {
+            targets,
+            grace_hours,
+            dry_run,
+            verbose,
+            json,
+        } => {
+            run_sweep(&targets, grace_hours, dry_run, verbose, json)?;
             Ok(0)
         }
         Commands::Gc {
@@ -3855,12 +3891,15 @@ fn restore(
 ) -> Result<()> {
     restore_with(invocation, identity, candidate, |digests| {
         let blobs = remote.blobs(digests)?;
-        if let Some(store) = l1 {
-            for (digest, bytes) in digests.iter().zip(&blobs) {
-                let _ = store.put_blob(digest, bytes);
-            }
-        }
-        Ok(blobs)
+        Ok(digests
+            .iter()
+            .zip(blobs)
+            .map(|(digest, bytes)| match l1 {
+                // Restored from the local copy, the output shares its blocks.
+                Some(store) if store.put_blob(digest, &bytes).is_ok() => Blob::Stored(store),
+                _ => Blob::Fetched(bytes),
+            })
+            .collect())
     })
 }
 
@@ -3879,19 +3918,76 @@ fn restore_l1(
     candidate: &ActionCandidate,
 ) -> Result<()> {
     restore_with(invocation, identity, candidate, |digests| {
-        read_blobs(store, digests)
+        Ok(digests.iter().map(|_| Blob::Stored(store)).collect())
     })
     .context("L1")
 }
 
-/// Verify the manifest describes exactly this unit's outputs, fetch and verify
-/// every blob (in one batch, so a remote fetch costs about one round trip),
-/// then write each output atomically with its mode.
-fn restore_with(
+/// A blob a restore draws on.
+enum Blob<'a> {
+    /// Downloaded and verified.
+    Fetched(Vec<u8>),
+    /// In a local store; verified as it is read or copied out.
+    Stored(&'a Store),
+}
+
+impl Blob<'_> {
+    fn bytes(self, digest: &str) -> Result<Vec<u8>> {
+        match self {
+            Blob::Fetched(bytes) => Ok(bytes),
+            Blob::Stored(store) => store.read_blob(digest),
+        }
+    }
+}
+
+/// An output written beside its destination, waiting to be moved into place.
+/// Dropped before then, it is removed.
+struct Staged {
+    temp: PathBuf,
+}
+
+impl Staged {
+    /// Writes `bytes` to a new file beside `destination`.
+    fn bytes(destination: &Path, bytes: &[u8]) -> Result<Self> {
+        let staged = Staged {
+            temp: temp_sibling(destination)?,
+        };
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staged.temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+
+    /// Copies blob `digest` beside `destination`, sharing the store's blocks
+    /// where the filesystem can, and verifies it.
+    fn blob(destination: &Path, store: &Store, digest: &str) -> Result<Self> {
+        let temp = temp_sibling(destination)?;
+        store.copy_blob_to(digest, &temp)?;
+        Ok(Staged { temp })
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Gone once installed; otherwise an abandoned restore's leftover.
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+/// Verify the manifest describes exactly this unit's outputs, fetch every
+/// blob (in one batch, so a remote fetch costs about one round trip), stage
+/// and verify every output beside its destination, and only then move each
+/// into place with its mode. A blob in a local store is copied out by block
+/// cloning where the filesystem supports it, so the output takes no space of
+/// its own until it is rewritten.
+fn restore_with<'a>(
     invocation: &Invocation,
     identity: &Identity,
     candidate: &ActionCandidate,
-    fetch: impl FnOnce(&[&str]) -> Result<Vec<Vec<u8>>>,
+    fetch: impl FnOnce(&[&str]) -> Result<Vec<Blob<'a>>>,
 ) -> Result<()> {
     validate_candidate_manifest(candidate)?;
     let supplied = candidate
@@ -3935,29 +4031,43 @@ fn restore_with(
             digests.len()
         )
     }
-    let stderr_blob = blobs.pop().expect("stderr requested");
-    let stdout_blob = blobs.pop().expect("stdout requested");
-    let downloaded = candidate.artifacts.iter().zip(blobs).collect::<Vec<_>>();
+    let stderr_blob = blobs
+        .pop()
+        .expect("stderr requested")
+        .bytes(&candidate.stderr.digest)?;
+    let stdout_blob = blobs
+        .pop()
+        .expect("stdout requested")
+        .bytes(&candidate.stdout.digest)?;
     if stdout_blob.len() as u64 != candidate.stdout.len
         || stderr_blob.len() as u64 != candidate.stderr.len
     {
         bail!("compiler stream length does not match manifest")
     }
-    for (artifact, stored) in downloaded {
-        let bytes = if artifact.file_name.ends_with(".d") {
-            localize_env_deps(
+    let mut staged = Vec::with_capacity(blobs.len());
+    for (artifact, blob) in candidate.artifacts.iter().zip(blobs) {
+        let destination = invocation.out_dir.join(&artifact.file_name);
+        let file = if artifact.file_name.ends_with(".d") {
+            let stored = blob.bytes(&artifact.digest)?;
+            let bytes = localize_env_deps(
                 &transform_dep_info(&stored, &identity.normalizer, true),
                 candidate,
                 identity,
-            )
+            );
+            Staged::bytes(&destination, &bytes)?
         } else {
-            stored
+            match blob {
+                Blob::Fetched(bytes) => Staged::bytes(&destination, &bytes)?,
+                Blob::Stored(store) => Staged::blob(&destination, store, &artifact.digest)?,
+            }
         };
-        let destination = invocation.out_dir.join(&artifact.file_name);
-        install_output(&destination, &bytes)?;
-        set_file_executable(&destination, artifact.executable)?;
+        set_file_executable(&file.temp, artifact.executable)?;
+        staged.push((artifact, destination, file));
+    }
+    for (artifact, destination, file) in &staged {
+        install_output(&file.temp, destination)?;
         if !artifact.file_name.ends_with(".d") {
-            identity.digests.remember(&destination, &artifact.digest);
+            identity.digests.remember(destination, &artifact.digest);
         }
     }
     let stdout = transform_compiler_stream(&stdout_blob, &identity.normalizer, true);
@@ -3967,12 +4077,12 @@ fn restore_with(
     Ok(())
 }
 
-/// Replace an output file. Windows refuses to replace an executable image
-/// that is running (a test binary still executing, or a loaded DLL) but
+/// Move a staged output into place. Windows refuses to replace an executable
+/// image that is running (a test binary still executing, or a loaded DLL) but
 /// allows renaming it; move it aside and sweep leftovers on later restores.
-fn install_output(destination: &Path, bytes: &[u8]) -> Result<()> {
-    match atomic_write(destination, bytes) {
-        Ok(()) => Ok(()),
+fn install_output(staged: &Path, destination: &Path) -> Result<()> {
+    match fs::rename(staged, destination) {
+        Ok(()) => sync_parent(destination),
         #[cfg(windows)]
         Err(error) if destination.exists() => {
             let parent = destination.parent().context("output has no parent")?;
@@ -3988,11 +4098,11 @@ fn install_output(destination: &Path, bytes: &[u8]) -> Result<()> {
             fs::rename(destination, &aside).with_context(|| {
                 format!("replace in-use output {}: {error:#}", destination.display())
             })?;
-            atomic_write(destination, bytes)?;
+            fs::rename(staged, destination)?;
             sweep_replaced(parent);
             Ok(())
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -4015,6 +4125,9 @@ fn sweep_replaced(dir: &Path) {
 struct Captured {
     candidate: ActionCandidate,
     blobs: BTreeMap<String, Vec<u8>>,
+    /// The output file each blob was read from, when it is stored as read
+    /// (not dep-info, which is normalized first).
+    sources: BTreeMap<String, PathBuf>,
     /// The outputs embed a checkout root; the candidate carries pin inputs.
     pinned: bool,
 }
@@ -4431,6 +4544,7 @@ fn capture_outputs(
     });
     let mut leaked = BTreeSet::<&str>::new();
     let mut blobs = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     let mut artifacts = Vec::new();
     let mut dep_text = None;
     for name in &names {
@@ -4476,6 +4590,9 @@ fn capture_outputs(
         let digest = digest_bytes(&stored);
         if !name.ends_with(".d") {
             identity.digests.remember(&path, &digest);
+            sources
+                .entry(digest.clone())
+                .or_insert_with(|| path.clone());
         }
         let executable = is_executable(&path)?;
         blobs.insert(digest.clone(), stored);
@@ -4663,6 +4780,7 @@ fn capture_outputs(
     Ok(Captured {
         candidate,
         blobs,
+        sources,
         pinned,
     })
 }
@@ -5009,7 +5127,16 @@ pub(crate) fn for_local_store(candidate: &ActionCandidate, identity: &Identity) 
 
 fn cache_captured(store: &Store, captured: &Captured) -> Result<()> {
     for (digest, bytes) in &captured.blobs {
-        store.put_blob(digest, bytes)?;
+        // Stored from the output file, the blob shares the output's blocks
+        // where the filesystem can clone them. Should the file no longer
+        // hold what was read, the bytes read are stored instead.
+        let from_file = captured
+            .sources
+            .get(digest)
+            .is_some_and(|source| store.put_blob_file(digest, source).is_ok());
+        if !from_file {
+            store.put_blob(digest, bytes)?;
+        }
     }
     store.put_candidate(captured.candidate.clone(), 8)?;
     Ok(())
@@ -5654,6 +5781,82 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+fn run_sweep(
+    targets: &[PathBuf],
+    grace_hours: u64,
+    dry_run: bool,
+    verbose: bool,
+    json: bool,
+) -> Result<()> {
+    let options = sweep::Options {
+        grace: Duration::from_secs(grace_hours * 60 * 60),
+        dry_run,
+    };
+    let color = terminal::stdout_color();
+    let mut reports = Vec::new();
+    let mut failed = 0;
+    for target in targets {
+        match sweep::sweep(target, options) {
+            Ok(report) => {
+                if !json {
+                    if verbose {
+                        for path in &report.removed {
+                            println!("{}", path.display());
+                        }
+                    }
+                    println!("{}", sweep_summary(&report, color));
+                }
+                reports.push(report);
+            }
+            Err(error) => {
+                failed += 1;
+                eprintln!(
+                    "{}",
+                    terminal::error(
+                        terminal::stderr_color(),
+                        &format!("sweep {}: {error:#}", target.display())
+                    )
+                );
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} target directories were not swept",
+            targets.len()
+        )
+    }
+    Ok(())
+}
+
+fn sweep_summary(report: &sweep::Report, color: bool) -> String {
+    let target = report.target.display().to_string();
+    if let Some(reason) = &report.skipped {
+        return terminal::warning(color, &target, &format!("skipped: {reason}"));
+    }
+    let verb = if report.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    terminal::status(
+        color,
+        "swept",
+        &target,
+        &format!(
+            "{verb} {} of {} units ({} files) and {} incremental sessions · {}",
+            report.units_removed,
+            report.units,
+            report.files_removed,
+            report.incremental_removed,
+            human_bytes(report.bytes_removed)
+        ),
+    )
 }
 
 fn run_archive(command: ArchiveCommands) -> Result<()> {
