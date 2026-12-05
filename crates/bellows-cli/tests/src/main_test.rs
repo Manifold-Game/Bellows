@@ -1465,9 +1465,17 @@ fn cargos_incremental_switches_never_reach_a_key() {
     // alone and the key holds as `-Cincremental`. Keyed by name as well, an
     // incremental build missed every dependency and build-script run another
     // build had stored (Manifold's build host, run_incremental, 2026-11-28).
-    for name in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+    for name in [
+        "CARGO_INCREMENTAL",
+        "CARGO_BUILD_INCREMENTAL",
+        "CARGO_PROFILE_RELEASE_INCREMENTAL",
+        "CARGO_PROFILE_TEST_FAST_INCREMENTAL",
+    ] {
         assert!(!is_relevant_environment_name(name), "{name}");
     }
+    // Only the profile switch itself: a profile's other settings stay keyed
+    // where they were.
+    assert!(is_relevant_environment_name("CARGO_PROFILE_RELEASE_DEBUG"));
     let normalizer = PathNormalizer::new(Vec::new());
     let vars = |incremental: &[(&str, &str)]| {
         let mut vars = vec![("RUSTFLAGS".to_string(), "-Dwarnings".to_string())];
@@ -1482,6 +1490,7 @@ fn cargos_incremental_switches_never_reach_a_key() {
     for incremental in [
         &[("CARGO_BUILD_INCREMENTAL", "true")][..],
         &[("CARGO_INCREMENTAL", "1")],
+        &[("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")],
         &[
             ("CARGO_INCREMENTAL", "0"),
             ("CARGO_BUILD_INCREMENTAL", "false"),

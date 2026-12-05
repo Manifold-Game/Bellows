@@ -13,7 +13,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(lib: &str, main: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(fixture_temp_root()).unwrap();
         let workspace = temp.path().join("workspace with spaces");
         fs::create_dir_all(workspace.join("src")).unwrap();
         fs::write(
@@ -142,6 +142,50 @@ fn fixture_cargo_home() -> &'static Path {
     })
 }
 
+/// The Cargo configuration files in `dir` and its ancestors, which a Cargo
+/// started below `dir` reads before (and whatever) `CARGO_HOME` says.
+fn ancestor_cargo_configs(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .flat_map(|d| [d.join(".cargo/config.toml"), d.join(".cargo/config")])
+        .filter(|config| config.is_file())
+        .collect()
+}
+
+/// Where fixtures make their temporary directories: the first of the system
+/// temp directory, this run's `CARGO_TARGET_TMPDIR` and the filesystem's own
+/// temp folder whose ancestors hold no Cargo configuration. An empty
+/// `CARGO_HOME` keeps the machine's home configuration out only when no
+/// ancestor of the fixture is that home: on Windows `%TEMP%` lies under
+/// `%USERPROFILE%`, whose `.cargo/config.toml` Cargo would read as an ancestor
+/// configuration (review of #58). With none of them free, the run stops,
+/// naming the files, rather than letting a setting reach the build under test.
+fn fixture_temp_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let system = std::env::temp_dir();
+        let own = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixtures");
+        let top = system
+            .ancestors()
+            .last()
+            .map(|root| root.join(if cfg!(windows) { "Temp" } else { "tmp" }))
+            .unwrap_or_else(|| system.clone());
+        let mut seen = Vec::new();
+        for candidate in [system, own, top] {
+            if fs::create_dir_all(&candidate).is_err() {
+                continue;
+            }
+            let configs = ancestor_cargo_configs(&candidate);
+            if configs.is_empty() {
+                return candidate;
+            }
+            seen.extend(configs);
+        }
+        panic!(
+            "every fixture root has a Cargo configuration above it, which the fixtures' Cargo would read: {seen:?};              point TMPDIR (TEMP on Windows) at a directory with no .cargo/config.toml above it"
+        );
+    })
+}
+
 #[test]
 fn fixtures_shed_the_outer_build_but_keep_what_a_nested_cargo_needs() {
     for name in [
@@ -185,9 +229,17 @@ fn fixtures_read_no_cargo_configuration_of_the_machine_running_the_tests() {
             home.join(config).display()
         );
     }
+    // Nor any configuration above a fixture: Cargo reads those before its
+    // home, whatever CARGO_HOME says.
+    let f = Fixture::new("pub fn value() -> u32 { 1 }", "fn main() {}");
+    assert_eq!(
+        ancestor_cargo_configs(&f.workspace),
+        Vec::<PathBuf>::new(),
+        "{}",
+        f.workspace.display()
+    );
     #[cfg(unix)]
     {
-        let f = Fixture::new("pub fn value() -> u32 { 1 }", "fn main() {}");
         let seen = checked(f.command("sh").args(["-c", "printf %s \"$CARGO_HOME\""]));
         assert_eq!(
             String::from_utf8(seen.stdout).unwrap(),
@@ -1618,6 +1670,24 @@ fn an_incremental_result_and_a_non_incremental_one_never_stand_in_for_each_other
     assert_eq!(
         decisions(&build(&f, "1"), "fixture"),
         ["LOCAL HIT", "LOCAL HIT"]
+    );
+    // The other way round, on sources neither kind has built: a plain result
+    // stored first is not restored into an incremental build.
+    second_checkout(&mut f, "fifth checkout");
+    fs::write(
+        f.workspace.join("src/lib.rs"),
+        "pub fn value() -> u32 { 2 }",
+    )
+    .unwrap();
+    build(&f, "0");
+    second_checkout(&mut f, "sixth checkout");
+    let incremental = build(&f, "1");
+    assert!(
+        !decisions(&incremental, "fixture")
+            .iter()
+            .any(|d| d.contains("HIT")),
+        "{}",
+        stderr(&incremental)
     );
 }
 
