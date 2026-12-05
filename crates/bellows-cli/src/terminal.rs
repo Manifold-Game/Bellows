@@ -142,6 +142,7 @@ fn event_label(kind: &str) -> (&'static str, &'static str) {
         "executed" => ("EXECUTED", BLUE),
         "captured" => ("CAPTURED", BLUE),
         "gc" => ("COLLECTED", GREEN),
+        "swept" => ("SWEPT", GREEN),
         _ => ("BELLOWS", CYAN),
     }
 }

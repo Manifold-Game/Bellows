@@ -31,6 +31,7 @@ mod leak;
 mod link;
 mod relay;
 mod restore;
+mod sweep;
 mod terminal;
 
 #[derive(Parser, Debug)]
@@ -134,6 +135,31 @@ enum Commands {
     Analyze {
         #[command(subcommand)]
         command: AnalyzeCommands,
+    },
+    /// Delete compiled units Cargo has superseded in target directories:
+    /// older copies of a crate left by toolchain, dependency, feature and
+    /// flag changes, and all but the newest incremental session. Keeps every
+    /// unit the newest build of each crate depends on, and anything built
+    /// within the grace period of its replacement. A target directory a
+    /// build holds is skipped.
+    Sweep {
+        /// Cargo target directories (the folder holding `debug/`, `release/`).
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
+        /// Keep a superseded unit built no more than this many hours before
+        /// its replacement, so builds alternating between two configurations
+        /// keep both.
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(0..=87_600))]
+        grace_hours: u64,
+        /// Report what would be removed without removing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print every path removed.
+        #[arg(long)]
+        verbose: bool,
+        /// Print the reports as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run a quiescent, reference-aware remote cache collection.
     Gc {
@@ -348,6 +374,16 @@ fn run_cli() -> Result<i32> {
         }
         Commands::Analyze { command } => {
             run_analysis(command)?;
+            Ok(0)
+        }
+        Commands::Sweep {
+            targets,
+            grace_hours,
+            dry_run,
+            verbose,
+            json,
+        } => {
+            run_sweep(&targets, grace_hours, dry_run, verbose, json)?;
             Ok(0)
         }
         Commands::Gc {
@@ -5745,6 +5781,82 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+fn run_sweep(
+    targets: &[PathBuf],
+    grace_hours: u64,
+    dry_run: bool,
+    verbose: bool,
+    json: bool,
+) -> Result<()> {
+    let options = sweep::Options {
+        grace: Duration::from_secs(grace_hours * 60 * 60),
+        dry_run,
+    };
+    let color = terminal::stdout_color();
+    let mut reports = Vec::new();
+    let mut failed = 0;
+    for target in targets {
+        match sweep::sweep(target, options) {
+            Ok(report) => {
+                if !json {
+                    if verbose {
+                        for path in &report.removed {
+                            println!("{}", path.display());
+                        }
+                    }
+                    println!("{}", sweep_summary(&report, color));
+                }
+                reports.push(report);
+            }
+            Err(error) => {
+                failed += 1;
+                eprintln!(
+                    "{}",
+                    terminal::error(
+                        terminal::stderr_color(),
+                        &format!("sweep {}: {error:#}", target.display())
+                    )
+                );
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} target directories were not swept",
+            targets.len()
+        )
+    }
+    Ok(())
+}
+
+fn sweep_summary(report: &sweep::Report, color: bool) -> String {
+    let target = report.target.display().to_string();
+    if let Some(reason) = &report.skipped {
+        return terminal::warning(color, &target, &format!("skipped: {reason}"));
+    }
+    let verb = if report.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    terminal::status(
+        color,
+        "swept",
+        &target,
+        &format!(
+            "{verb} {} of {} units ({} files) and {} incremental sessions · {}",
+            report.units_removed,
+            report.units,
+            report.files_removed,
+            report.incremental_removed,
+            human_bytes(report.bytes_removed)
+        ),
+    )
 }
 
 fn run_archive(command: ArchiveCommands) -> Result<()> {
