@@ -37,7 +37,8 @@ New in the static key:
   `-C linker=` or the target default (`cc`, or `link.exe` on MSVC), its
   content digest, and its `--version`/`-v` banner. Linker-selection link args
   (`-fuse-ld=`, `-B`) are resolved the same way.
-- `CARGO_INCREMENTAL` and `CARGO_BUILD_INCREMENTAL` (build.incremental) are
+- `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL` (build.incremental) and
+  `CARGO_PROFILE_<NAME>_INCREMENTAL` (profile.<name>.incremental) are
   not part of any key. Their effect is visible in the arguments: Cargo passes
   `-C incremental=` to its local units only, and the key holds it as a bare
   `-Cincremental` marker (see Incremental), so a build that turns incremental

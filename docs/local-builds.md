@@ -81,7 +81,10 @@ invocation is looked up with its session directory removed from the key, so a
 fresh worktree restores workspace members like any other crate. Whether a
 compile is incremental stays in the key (as a bare `-Cincremental`): an
 incremental result is never restored into a non-incremental build, nor the
-other way round. On a miss rustc
+other way round. Versions before this marker published incremental compiles
+under their plain keys, so every compile key also holds a keying salt, and
+results stored by those versions are not found again: the first build after
+the upgrade is cold once (see docs/protocol.md). On a miss rustc
 compiles with incremental enabled, in a per-unit session directory beneath
 Cargo's own (`{crate}-bellows{extra}`, still removed by `cargo clean -p`).
 Only a compile that started without a session is published. Edit-loop

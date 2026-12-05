@@ -17,6 +17,19 @@ the same bytes differently.
 Backward compatibility can be added later through explicit decoders and
 migration tests. It must never be inferred from similar JSON shapes.
 
+## Unreleased / protocol 6 (unchanged), compile keying `incremental-marker-v1`
+
+Every compile key now holds a keying salt (`COMPILE_KEYING`). Earlier versions
+published an incremental compile under its plain key, so a store they fed can
+hold incremental results (more codegen units) where a non-incremental build
+looks. The salt leaves every result stored before it unreachable instead of
+trusting it. No record format changes and no directory moves: clients and
+servers of protocol 6 still interoperate, results published by older clients
+are simply not found by newer ones, and the first build of each store after
+the upgrade is cold. Incremental compiles hold a bare `-Cincremental` in their
+key; `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL` and
+`CARGO_PROFILE_<NAME>_INCREMENTAL` are out of every key.
+
 ## Version 0.3.15 / protocol 6 (unchanged)
 
 The latency work changes no wire format, record or key, so protocol 6 clients

@@ -1474,8 +1474,10 @@ fn cargos_incremental_switches_never_reach_a_key() {
         assert!(!is_relevant_environment_name(name), "{name}");
     }
     // Only the profile switch itself: a profile's other settings stay keyed
-    // where they were.
+    // where they were, and a name that names no profile is not a switch.
     assert!(is_relevant_environment_name("CARGO_PROFILE_RELEASE_DEBUG"));
+    assert!(!is_profile_incremental_switch("CARGO_PROFILE__INCREMENTAL"));
+    assert!(!is_profile_incremental_switch("CARGO_PROFILE_INCREMENTAL"));
     let normalizer = PathNormalizer::new(Vec::new());
     let vars = |incremental: &[(&str, &str)]| {
         let mut vars = vec![("RUSTFLAGS".to_string(), "-Dwarnings".to_string())];
@@ -1579,4 +1581,12 @@ fn a_build_schedulers_label_never_reaches_a_key() {
             ["CARGO_PKG_NAME"]
         );
     }
+}
+
+#[test]
+fn every_compile_key_holds_the_keying_salt() {
+    // Results stored before the `-Cincremental` marker hold incremental
+    // compiles under plain keys; this salt is what keeps them from being
+    // found. It changes only deliberately, with a note in docs/protocol.md.
+    assert_eq!(COMPILE_KEYING, b"incremental-marker-v1");
 }

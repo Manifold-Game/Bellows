@@ -145,7 +145,7 @@ pub fn launched_as(args: &[OsString]) -> Option<PathBuf> {
 pub fn run(real: &Path, args: &[OsString]) -> Result<ExitStatus> {
     SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
     let configured = env::var_os("BELLOWS_STATE_DIR").is_some()
-        && env::var("BELLOWS_BUILD_SCRIPTS").as_deref() != Ok("0");
+        && build_scripts_enabled(env::var("BELLOWS_BUILD_SCRIPTS").ok().as_deref());
     let (Some(out_dir), true) = (env::var_os("OUT_DIR").map(PathBuf::from), configured) else {
         return Ok(Command::new(real).args(args).status()?);
     };

@@ -3118,6 +3118,14 @@ fn normalized_compiler_arguments(
     normalized
 }
 
+/// A salt every compile key holds. Change it when results stored under the
+/// earlier keying must never be found again. "incremental-marker-v1": before
+/// the `-Cincremental` marker, an incremental compile was published under its
+/// plain key, so a store any earlier version fed can hold incremental results
+/// where a non-incremental build looks; the new salt leaves all of them
+/// unreachable (one cold build per store) without moving any store directory.
+const COMPILE_KEYING: &[u8] = b"incremental-marker-v1";
+
 fn build_identity(invocation: &Invocation) -> Result<Identity> {
     // Cargo can change directory for a manifest or a nested build. Relative
     // rustc arguments and dep-info belong to that invocation's working dir,
@@ -3160,6 +3168,7 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
         "output kind changed".into(),
         digest_bytes(invocation.kind.name().as_bytes()),
     );
+    components.insert("cache keying changed".into(), digest_bytes(COMPILE_KEYING));
     let mut hasher = blake3::Hasher::new();
     hash_field(
         &mut hasher,
@@ -3168,6 +3177,7 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
     );
     hash_field(&mut hasher, "compiler", &compiler.stdout);
     hash_field(&mut hasher, "dep-info-format", dep_info_format);
+    hash_field(&mut hasher, "keying", COMPILE_KEYING);
     hash_field(
         &mut hasher,
         "output-kind",
@@ -3643,8 +3653,20 @@ fn is_relevant_environment_name(name: &str) -> bool {
     ];
     !BELLOWS_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_CONTROL.contains(&name)
+        && !is_profile_incremental_switch(name)
         && (EXACT_ENVIRONMENT.contains(&name)
             || PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
+}
+
+/// `CARGO_PROFILE_<NAME>_INCREMENTAL` (profile.<name>.incremental set through
+/// the environment) is a third switch for the same thing as CARGO_INCREMENTAL:
+/// it reaches the compiler only as `-C incremental=` on Cargo's local units,
+/// which the key holds as `-Cincremental`. Keyed by name, a build that turned
+/// incremental on this way missed every dependency and build-script run.
+fn is_profile_incremental_switch(name: &str) -> bool {
+    name.strip_prefix("CARGO_PROFILE_")
+        .and_then(|rest| rest.strip_suffix("_INCREMENTAL"))
+        .is_some_and(|profile| !profile.is_empty())
 }
 
 fn hash_field(hasher: &mut blake3::Hasher, name: &str, bytes: &[u8]) {
