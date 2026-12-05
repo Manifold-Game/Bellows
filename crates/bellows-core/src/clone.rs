@@ -13,7 +13,7 @@
 //! `BELLOWS_CLONE=0` always copies.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -63,11 +63,22 @@ pub fn clone_file(source: &Path, destination: &Path) -> io::Result<()> {
     })
 }
 
+/// A plain read and write of every byte. (`io::copy` between files would use
+/// `copy_file_range` on Linux, which Btrfs and XFS turn into a clone: with
+/// cloning turned off, a copy must not share blocks either.)
 fn copy_file(source: &Path, destination: &Path) -> io::Result<()> {
     let mut source = File::open(source)?;
     finish(destination, |target| {
-        io::copy(&mut source, target)?;
-        Ok(())
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = match source.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            target.write_all(&buffer[..read])?;
+        }
     })
 }
 
