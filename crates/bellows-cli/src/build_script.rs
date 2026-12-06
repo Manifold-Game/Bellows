@@ -63,11 +63,23 @@ pub fn is_build_script_compile(crate_name: &str, out_dir: &Path) -> bool {
             .is_some_and(|name| name == "build")
 }
 
-/// Replace a freshly compiled or restored script with the launcher.
+/// Whether build-script runs go through the launcher: everything but `BELLOWS_BUILD_SCRIPTS=0`.
+fn build_scripts_enabled(setting: Option<&str>) -> bool {
+    setting != Some("0")
+}
+
+/// Replace a freshly compiled or restored script with the launcher, unless `BELLOWS_BUILD_SCRIPTS=0`.
 pub fn install_launcher(out_dir: &Path, unit_file: &str) -> Result<()> {
-    if env::var("BELLOWS_BUILD_SCRIPTS").as_deref() == Ok("0") {
+    if !build_scripts_enabled(env::var("BELLOWS_BUILD_SCRIPTS").ok().as_deref()) {
         return Ok(());
     }
+    install_launcher_always(out_dir, unit_file)
+}
+
+/// The install itself, whatever the environment says: the tests call this, so they don't depend on a variable the
+/// caller's environment may set (Manifold's build host sets `BELLOWS_BUILD_SCRIPTS=0` for every job, and the launcher
+/// test failed there).
+fn install_launcher_always(out_dir: &Path, unit_file: &str) -> Result<()> {
     let script = out_dir.join(unit_file);
     let real_name = format!("{REAL_PREFIX}{unit_file}");
     let real = out_dir.join(&real_name);
@@ -133,7 +145,7 @@ pub fn launched_as(args: &[OsString]) -> Option<PathBuf> {
 pub fn run(real: &Path, args: &[OsString]) -> Result<ExitStatus> {
     SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
     let configured = env::var_os("BELLOWS_STATE_DIR").is_some()
-        && env::var("BELLOWS_BUILD_SCRIPTS").as_deref() != Ok("0");
+        && build_scripts_enabled(env::var("BELLOWS_BUILD_SCRIPTS").ok().as_deref());
     let (Some(out_dir), true) = (env::var_os("OUT_DIR").map(PathBuf::from), configured) else {
         return Ok(Command::new(real).args(args).status()?);
     };

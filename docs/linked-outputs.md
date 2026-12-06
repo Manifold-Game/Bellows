@@ -37,9 +37,12 @@ New in the static key:
   `-C linker=` or the target default (`cc`, or `link.exe` on MSVC), its
   content digest, and its `--version`/`-v` banner. Linker-selection link args
   (`-fuse-ld=`, `-B`) are resolved the same way.
-- `CARGO_INCREMENTAL` is no longer part of the static key. Its effect is
-  visible in the arguments, and `-C incremental=` is excluded from the key
-  (see Incremental).
+- `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL` (build.incremental) and
+  `CARGO_PROFILE_<NAME>_INCREMENTAL` (profile.<name>.incremental) are
+  not part of any key. Their effect is visible in the arguments: Cargo passes
+  `-C incremental=` to its local units only, and the key holds it as a bare
+  `-Cincremental` marker (see Incremental), so a build that turns incremental
+  on still restores its dependencies and build-script runs.
 
 Candidate manifest (learned from the compile, verified before every restore):
 
@@ -111,8 +114,12 @@ for libraries.
 ## Incremental hybrid
 
 `bellows run` no longer forces `CARGO_INCREMENTAL=0`. An invocation carrying
-`-C incremental=` is looked up with the incremental argument removed from the
-key.
+`-C incremental=` is looked up with its session directory removed from the
+key; the key holds a bare `-Cincremental` instead. Every incremental compile of
+a unit shares one key whatever its session path, and an incremental result and
+a non-incremental one never stand in for each other: rustc splits an
+incremental compile into more codegen units, so a build that compiles like CI
+(`CARGO_INCREMENTAL=0`) must not restore one.
 
 - **Hit:** outputs are restored. rustc's incremental session is untouched and
   remains self-consistent.

@@ -13,7 +13,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(lib: &str, main: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(fixture_temp_root()).unwrap();
         let workspace = temp.path().join("workspace with spaces");
         fs::create_dir_all(workspace.join("src")).unwrap();
         fs::write(
@@ -38,6 +38,7 @@ impl Fixture {
                 cmd.env_remove(name);
             }
         }
+        cmd.env("CARGO_HOME", fixture_cargo_home());
         cmd.env("BELLOWS_COLOR", "never");
         cmd
     }
@@ -106,11 +107,11 @@ impl Fixture {
 }
 /// Whether a fixture's commands inherit a variable of the test process. The
 /// build under test must not see the Bellows, Cargo and rustc settings of the
-/// build that runs the tests, with two exceptions: `CARGO_HOME`, and the
-/// marks of a build scheduler in front of Cargo (cargo-hold's `CARGO_HOLD_*`).
-/// Those say that this process already runs inside a hold; without them a
-/// fixture's Cargo waits for the hold its own `cargo test` holds. No cache
-/// key covers them.
+/// build that runs the tests, with one exception: the marks of a build
+/// scheduler in front of Cargo (cargo-hold's `CARGO_HOLD_*`). Those say that
+/// this process already runs inside a hold; without them a fixture's Cargo
+/// waits for the hold its own `cargo test` holds. No cache key covers them.
+/// `CARGO_HOME` is not inherited either: fixtures get fixture_cargo_home.
 fn inherited(name: &str) -> bool {
     let from_the_outer_build = name.starts_with("BELLOWS_")
         || name.starts_with("CARGO_")
@@ -118,8 +119,71 @@ fn inherited(name: &str) -> bool {
             name,
             "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUSTC"
         );
-    // Keep CARGO_HOME for the installed toolchain's normal lookup.
-    !from_the_outer_build || name == "CARGO_HOME" || name.starts_with("CARGO_HOLD_")
+    !from_the_outer_build || name.starts_with("CARGO_HOLD_")
+}
+
+/// The `CARGO_HOME` of every fixture command: an empty one, shared by the
+/// fixtures of this test run. A fixture's Cargo reads the configuration in its
+/// home, and the home of the machine that runs the tests can hold settings the
+/// build under test must not see: the build host's sets `BELLOWS_L1 = "0"`
+/// under `[env]`, which turned the fixtures' local store off and failed every
+/// test that expects a local hit (ready 8335, 2026-11-19). The fixtures depend
+/// only on path crates and build offline, so they need nothing from a real
+/// home. The toolchain is found as before, through `PATH` and `RUSTUP_HOME`.
+fn fixture_cargo_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixture-cargo-home");
+        fs::create_dir_all(&home).unwrap();
+        for config in ["config.toml", "config", "credentials.toml", "credentials"] {
+            let _ = fs::remove_file(home.join(config));
+        }
+        home
+    })
+}
+
+/// The Cargo configuration files in `dir` and its ancestors, which a Cargo
+/// started below `dir` reads before (and whatever) `CARGO_HOME` says.
+fn ancestor_cargo_configs(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .flat_map(|d| [d.join(".cargo/config.toml"), d.join(".cargo/config")])
+        .filter(|config| config.is_file())
+        .collect()
+}
+
+/// Where fixtures make their temporary directories: the first of the system
+/// temp directory, this run's `CARGO_TARGET_TMPDIR` and the filesystem's own
+/// temp folder whose ancestors hold no Cargo configuration. An empty
+/// `CARGO_HOME` keeps the machine's home configuration out only when no
+/// ancestor of the fixture is that home: on Windows `%TEMP%` lies under
+/// `%USERPROFILE%`, whose `.cargo/config.toml` Cargo would read as an ancestor
+/// configuration (review of #58). With none of them free, the run stops,
+/// naming the files, rather than letting a setting reach the build under test.
+fn fixture_temp_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let system = std::env::temp_dir();
+        let own = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixtures");
+        let top = system
+            .ancestors()
+            .last()
+            .map(|root| root.join(if cfg!(windows) { "Temp" } else { "tmp" }))
+            .unwrap_or_else(|| system.clone());
+        let mut seen = Vec::new();
+        for candidate in [system, own, top] {
+            if fs::create_dir_all(&candidate).is_err() {
+                continue;
+            }
+            let configs = ancestor_cargo_configs(&candidate);
+            if configs.is_empty() {
+                return candidate;
+            }
+            seen.extend(configs);
+        }
+        panic!(
+            "every fixture root has a Cargo configuration above it, which the fixtures' Cargo would read: {seen:?}; point TMPDIR (TEMP on Windows) at a directory with no .cargo/config.toml above it"
+        );
+    })
 }
 
 #[test]
@@ -127,6 +191,7 @@ fn fixtures_shed_the_outer_build_but_keep_what_a_nested_cargo_needs() {
     for name in [
         "BELLOWS_STATE_DIR",
         "BELLOWS_MAX_MB",
+        "CARGO_HOME",
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_JOBS",
         "CARGO_MANIFEST_DIR",
@@ -135,13 +200,7 @@ fn fixtures_shed_the_outer_build_but_keep_what_a_nested_cargo_needs() {
     ] {
         assert!(!inherited(name), "{name}");
     }
-    for name in [
-        "PATH",
-        "HOME",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-    ] {
+    for name in ["PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
         assert!(inherited(name), "{name}");
     }
     // A scheduler in front of Cargo (cargo-hold) marks everything inside a
@@ -149,6 +208,43 @@ fn fixtures_shed_the_outer_build_but_keep_what_a_nested_cargo_needs() {
     // `cargo test` that is running it, and never starts.
     for name in ["CARGO_HOLD_ACTIVE", "CARGO_HOLD_LABEL", "CARGO_HOLD_SKIP"] {
         assert!(inherited(name), "{name}");
+    }
+}
+
+#[test]
+fn fixtures_read_no_cargo_configuration_of_the_machine_running_the_tests() {
+    // The home of the machine that runs the tests may set `[env]` values for
+    // Bellows (the build host's turns the local store off); a fixture's Cargo
+    // must not apply them to the build under test.
+    let home = fixture_cargo_home();
+    assert!(
+        home.starts_with(env!("CARGO_TARGET_TMPDIR")),
+        "{}",
+        home.display()
+    );
+    for config in ["config.toml", "config"] {
+        assert!(
+            !home.join(config).exists(),
+            "{}",
+            home.join(config).display()
+        );
+    }
+    // Nor any configuration above a fixture: Cargo reads those before its
+    // home, whatever CARGO_HOME says.
+    let f = Fixture::new("pub fn value() -> u32 { 1 }", "fn main() {}");
+    assert_eq!(
+        ancestor_cargo_configs(&f.workspace),
+        Vec::<PathBuf>::new(),
+        "{}",
+        f.workspace.display()
+    );
+    #[cfg(unix)]
+    {
+        let seen = checked(f.command("sh").args(["-c", "printf %s \"$CARGO_HOME\""]));
+        assert_eq!(
+            String::from_utf8(seen.stdout).unwrap(),
+            home.to_string_lossy()
+        );
     }
 }
 
@@ -164,6 +260,32 @@ fn checked(command: &mut Command) -> Output {
 }
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+/// Whether `log` names one of the wrapper's virtual roots (`/bellows/checkout`, `/bellows/target`, ...). A real path
+/// that only has a `bellows` directory in it (a checkout under `.../buildhost/bellows/lanes/...`) doesn't count.
+fn names_a_virtual_root(log: &str) -> bool {
+    ["cargo-home", "checkout", "workspace", "target", "profile"]
+        .iter()
+        .any(|root| {
+            let virtual_root = format!("/bellows/{root}");
+            log.match_indices(&virtual_root).any(|(at, _)| {
+                !log[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+        })
+}
+
+#[test]
+fn virtual_roots_are_told_apart_from_real_bellows_directories() {
+    assert!(names_a_virtual_root(
+        " --> /bellows/checkout/ui/warn.rs:1:17"
+    ));
+    assert!(names_a_virtual_root(
+        "\"file_name\":\"/bellows/target/out/gen.rs\""
+    ));
+    assert!(!names_a_virtual_root(
+        "RUNNING local  /home/builder/buildhost/bellows/lanes/x/target/debug/bellows rustc /tmp/w/ui/warn.rs"
+    ));
+    assert!(!names_a_virtual_root(" --> /tmp/x/bellows/target/warn.rs"));
 }
 
 #[test]
@@ -1269,7 +1391,7 @@ fn test_harnesses_share_across_checkouts_unless_they_embed_a_checkout_path() {
             ),
             (
                 "tests/baked.rs",
-                "#[test] fn baked() { let manifest = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/Cargo.toml\"); assert!(std::fs::read_to_string(manifest).unwrap().contains(\"fixture\")); println!(\"BAKED={}\", env!(\"CARGO_MANIFEST_DIR\")); }",
+                "#[test] fn baked() { let manifest = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/Cargo.toml\"); assert!(std::fs::read_to_string(manifest).unwrap().contains(\"fixture\")); eprintln!(\"BAKED={}\", env!(\"CARGO_MANIFEST_DIR\")); }",
             ),
         ],
     );
@@ -1296,11 +1418,13 @@ fn test_harnesses_share_across_checkouts_unless_they_embed_a_checkout_path() {
         log.contains("environment changed: CARGO_MANIFEST_DIR"),
         "{log}"
     );
-    // The recompiled path-baking test reads this checkout's files.
-    let stdout = String::from_utf8_lossy(&second.stdout);
+    // The recompiled path-baking test reads this checkout's files. It
+    // reports on stderr: on stdout, under --nocapture, its line could land
+    // inside libtest's own "test baked ... " line, and the results compared
+    // below would differ by checkout path (job 10947, 2026-12-06).
     assert!(
-        stdout.contains(&format!("BAKED={}", f.workspace.display())),
-        "{stdout}"
+        log.contains(&format!("BAKED={}", f.workspace.display())),
+        "{log}"
     );
     // Identical results: every harness passes in both checkouts.
     let results = |output: &Output| {
@@ -1509,6 +1633,137 @@ fn incremental_compiles_publish_only_from_scratch_sessions() {
     ));
     let output = checked(&mut f.command(binary));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "3");
+}
+
+#[test]
+fn an_incremental_result_and_a_non_incremental_one_never_stand_in_for_each_other() {
+    let mut f = Fixture::new(
+        "pub fn value() -> u32 { 1 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    f.lock();
+    let build = |f: &Fixture, incremental: &str| {
+        checked(
+            f.local()
+                .args(["cargo", "build", "--offline"])
+                .env("CARGO_INCREMENTAL", incremental),
+        )
+    };
+    // A from-scratch incremental compile is stored ...
+    build(&f, "1");
+    // ... but a non-incremental build of the same sources elsewhere does not
+    // restore it, and stores its own result.
+    second_checkout(&mut f, "non-incremental checkout");
+    let plain = build(&f, "0");
+    assert!(
+        !decisions(&plain, "fixture")
+            .iter()
+            .any(|d| d.contains("HIT")),
+        "{}",
+        stderr(&plain)
+    );
+    // Each kind restores its own kind.
+    second_checkout(&mut f, "third checkout");
+    assert_eq!(
+        decisions(&build(&f, "0"), "fixture"),
+        ["LOCAL HIT", "LOCAL HIT"]
+    );
+    second_checkout(&mut f, "fourth checkout");
+    assert_eq!(
+        decisions(&build(&f, "1"), "fixture"),
+        ["LOCAL HIT", "LOCAL HIT"]
+    );
+    // The other way round, on sources neither kind has built: a plain result
+    // stored first is not restored into an incremental build.
+    second_checkout(&mut f, "fifth checkout");
+    fs::write(
+        f.workspace.join("src/lib.rs"),
+        "pub fn value() -> u32 { 2 }",
+    )
+    .unwrap();
+    let plain = build(&f, "0");
+    let stored = decisions(&plain, "fixture");
+    assert!(
+        !stored.is_empty() && stored.iter().all(|d| d == "CACHE MISS"),
+        "the plain build must compile and store the new sources: {}",
+        stderr(&plain)
+    );
+    second_checkout(&mut f, "sixth checkout");
+    let incremental = build(&f, "1");
+    let restored = decisions(&incremental, "fixture");
+    assert!(
+        !restored.is_empty() && !restored.iter().any(|d| d.contains("HIT")),
+        "{}",
+        stderr(&incremental)
+    );
+}
+
+/// Cargo builds only its local units incremental, so an incremental build's
+/// dependencies are the same compiles as a non-incremental build's. Turned on
+/// by either of Cargo's switches (`CARGO_INCREMENTAL`, or build.incremental
+/// as `CARGO_BUILD_INCREMENTAL`), the build restores them; its own crate,
+/// compiled with `-C incremental=`, stays keyed apart.
+#[cfg(unix)]
+#[test]
+fn an_incremental_build_restores_its_dependencies_whichever_switch_turns_it_on() {
+    let mut f = Fixture::new("", "fn main() { println!(\"{}\", dep::value()); }");
+    depend_on_registry_package(&f);
+    f.lock();
+    // Unpack the package into Cargo's home before the measured builds, as a
+    // build host's prepare step does, so the first measured build does not
+    // compile sources written moments before.
+    checked(
+        f.command("cargo")
+            .args(["build", "--release", "--offline", "--target-dir"])
+            .arg(f.temp.path().join("unpack-target")),
+    );
+    let build = |f: &Fixture, incremental: &[(&str, &str)]| {
+        let mut command = f.local();
+        command.args(["cargo", "build", "--release", "--offline"]);
+        for (name, value) in incremental {
+            command.env(name, value);
+        }
+        checked(&mut command)
+    };
+    let plain = build(&f, &[]);
+    assert_eq!(
+        decisions(&plain, "dep"),
+        ["CACHE MISS"],
+        "{}",
+        stderr(&plain)
+    );
+
+    // build.incremental: the dependency is restored; the crate itself is
+    // compiled incrementally, and no non-incremental result stands in for it.
+    second_checkout(&mut f, "build.incremental checkout");
+    let output = build(&f, &[("CARGO_BUILD_INCREMENTAL", "true")]);
+    let log = stderr(&output);
+    assert_eq!(decisions(&output, "dep"), ["LOCAL HIT"], "{log}");
+    let own = decisions(&output, "fixture");
+    assert!(
+        !own.is_empty() && !own.iter().any(|d| d.contains("HIT")),
+        "{log}"
+    );
+    let sessions = f.workspace.join("target/release/incremental");
+    assert!(
+        fs::read_dir(&sessions).is_ok_and(|mut entries| entries.next().is_some()),
+        "no incremental session in {}: {log}",
+        sessions.display()
+    );
+    assert_eq!(f.value("target"), "7");
+
+    // CARGO_INCREMENTAL: the dependency again, and the crate's incremental
+    // result from the build above, since both switches make the same compile.
+    second_checkout(&mut f, "CARGO_INCREMENTAL checkout");
+    let output = build(&f, &[("CARGO_INCREMENTAL", "1")]);
+    let log = stderr(&output);
+    assert_eq!(decisions(&output, "dep"), ["LOCAL HIT"], "{log}");
+    assert_eq!(
+        decisions(&output, "fixture"),
+        ["LOCAL HIT", "LOCAL HIT"],
+        "{log}"
+    );
+    assert_eq!(f.value("target"), "7");
 }
 
 #[test]
@@ -2136,7 +2391,7 @@ fn diagnostics_show_real_paths_for_snapshot_tests() {
         let log = stderr(&output);
         assert!(output.status.success(), "{log}");
         assert!(log.contains(&expected), "{attempt}: {log}");
-        assert!(!log.contains("/bellows/"), "{attempt}: {log}");
+        assert!(!names_a_virtual_root(&log), "{attempt}: {log}");
         fs::remove_dir_all(f.workspace.join("out")).unwrap();
     }
     let failing = f.workspace.join("ui/fail.rs");
@@ -2145,7 +2400,7 @@ fn diagnostics_show_real_paths_for_snapshot_tests() {
     assert!(!output.status.success());
     let log = stderr(&output);
     assert!(log.contains(&format!("{}", failing.display())), "{log}");
-    assert!(!log.contains("/bellows/"), "{log}");
+    assert!(!names_a_virtual_root(&log), "{log}");
 }
 
 #[test]
@@ -2263,7 +2518,7 @@ fn diagnostics_quote_restored_dependency_sources_like_plain_cargo() {
         diagnostic(&cached).contains("pub fn register<S: Side>()"),
         "{log}"
     );
-    assert!(!log.contains("/bellows/"), "{log}");
+    assert!(!names_a_virtual_root(&log), "{log}");
 }
 
 #[test]
@@ -2327,7 +2582,7 @@ fn diagnostics_quote_checkout_sources_from_a_project_outside_the_checkout() {
         "{log}"
     );
     assert!(
-        !log.contains("/bellows/") && !log.contains("trybuild/ui/engine"),
+        !names_a_virtual_root(&log) && !log.contains("trybuild/ui/engine"),
         "{log}"
     );
 }
@@ -3379,4 +3634,68 @@ fn the_same_compile_under_another_hold_label_is_a_hit() {
     );
     assert!(!log.contains("CARGO_HOLD"), "{log}");
     assert_eq!(f.value("target"), "42");
+}
+
+/// Serves the package `dep` 0.1.0 from a local registry at `<temp>/registry`
+/// and makes the fixture's binary depend on it, with line tables so its
+/// library records the directory it was compiled in. Cargo unpacks the
+/// package into the `registry/src` of whichever home it is given, and runs
+/// rustc in the unpacked directory, as for any crates.io package.
+#[cfg(unix)]
+fn depend_on_registry_package(f: &Fixture) {
+    let source = f.temp.path().join("dep-source");
+    write_files(
+        &source,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname=\"dep\"\nversion=\"0.1.0\"\nedition=\"2024\"\ndescription=\"fixture\"\nlicense=\"MIT\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod inner;\npub fn value() -> u32 { inner::value() }\npub fn here() -> &'static str { file!() }\n",
+            ),
+            ("src/inner.rs", "pub fn value() -> u32 { 7 }\n"),
+        ],
+    );
+    checked(f.command("cargo").current_dir(&source).args([
+        "package",
+        "--offline",
+        "--no-verify",
+        "--allow-dirty",
+    ]));
+    let registry = f.temp.path().join("registry");
+    let packaged = registry.join("dep-0.1.0.crate");
+    fs::create_dir_all(registry.join("index/3/d")).unwrap();
+    fs::copy(source.join("target/package/dep-0.1.0.crate"), &packaged).unwrap();
+    let sum = checked(f.command("sha256sum").arg(&packaged));
+    let sum = String::from_utf8(sum.stdout).unwrap();
+    let cksum = sum.split_whitespace().next().unwrap();
+    fs::write(
+        registry.join("index/3/d/dep"),
+        format!(
+            "{{\"name\":\"dep\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{cksum}\",\"features\":{{}},\"yanked\":false}}\n"
+        ),
+    )
+    .unwrap();
+    write_files(
+        &f.workspace,
+        &[(
+            ".cargo/config.toml",
+            &format!(
+                "[source.crates-io]\nreplace-with = \"fixture-registry\"\n[source.fixture-registry]\nlocal-registry = \"{}\"\n",
+                registry.display()
+            ),
+        )],
+    );
+    let manifest = f.workspace.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        text.replace(
+            "[workspace]",
+            "[dependencies]\ndep = \"0.1.0\"\n[profile.release]\ndebug = \"line-tables-only\"\n[workspace]",
+        ),
+    )
+    .unwrap();
 }
