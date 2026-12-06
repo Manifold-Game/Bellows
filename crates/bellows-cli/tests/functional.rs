@@ -1391,7 +1391,7 @@ fn test_harnesses_share_across_checkouts_unless_they_embed_a_checkout_path() {
             ),
             (
                 "tests/baked.rs",
-                "#[test] fn baked() { let manifest = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/Cargo.toml\"); assert!(std::fs::read_to_string(manifest).unwrap().contains(\"fixture\")); println!(\"BAKED={}\", env!(\"CARGO_MANIFEST_DIR\")); }",
+                "#[test] fn baked() { let manifest = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/Cargo.toml\"); assert!(std::fs::read_to_string(manifest).unwrap().contains(\"fixture\")); eprintln!(\"BAKED={}\", env!(\"CARGO_MANIFEST_DIR\")); }",
             ),
         ],
     );
@@ -1418,11 +1418,13 @@ fn test_harnesses_share_across_checkouts_unless_they_embed_a_checkout_path() {
         log.contains("environment changed: CARGO_MANIFEST_DIR"),
         "{log}"
     );
-    // The recompiled path-baking test reads this checkout's files.
-    let stdout = String::from_utf8_lossy(&second.stdout);
+    // The recompiled path-baking test reads this checkout's files. It
+    // reports on stderr: on stdout, under --nocapture, its line could land
+    // inside libtest's own "test baked ... " line, and the results compared
+    // below would differ by checkout path (job 10947, 2026-12-06).
     assert!(
-        stdout.contains(&format!("BAKED={}", f.workspace.display())),
-        "{stdout}"
+        log.contains(&format!("BAKED={}", f.workspace.display())),
+        "{log}"
     );
     // Identical results: every harness passes in both checkouts.
     let results = |output: &Output| {
