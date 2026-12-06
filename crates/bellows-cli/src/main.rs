@@ -3070,9 +3070,12 @@ fn normalized_compiler_arguments(
     let mut path_value = false;
     let mut skip_next = false;
     for (index, arg) in invocation.args.iter().enumerate() {
-        // The incremental session directory is scratch state, not an input:
-        // incremental and non-incremental compiles of the same crate share
-        // one identity (see the incremental policy in compile_and_capture).
+        // The incremental session directory is scratch state, not an input,
+        // so its path stays out of the key. Whether the compile is
+        // incremental goes in: rustc then splits code into more codegen units
+        // and may reuse session state, so an incremental result must never
+        // be restored into a non-incremental build (a gate that builds like
+        // CI) or the other way round.
         if std::mem::take(&mut skip_next) {
             continue;
         }
@@ -3082,10 +3085,12 @@ fn normalized_compiler_arguments(
                 .get(index + 1)
                 .is_some_and(|value| value.starts_with("incremental="))
         {
+            normalized.push("-Cincremental".to_owned());
             skip_next = true;
             continue;
         }
         if arg.starts_with("-Cincremental=") {
+            normalized.push("-Cincremental".to_owned());
             continue;
         }
         // Terminal width only reflows rendered diagnostics. It is checked
@@ -3111,6 +3116,30 @@ fn normalized_compiler_arguments(
         path_value = matches!(arg.as_str(), "--out-dir" | "--extern" | "-L");
     }
     normalized
+}
+
+/// A salt every compile key holds. Change it when results stored under the
+/// earlier keying must never be found again. "incremental-marker-v1": before
+/// the `-Cincremental` marker, an incremental compile was published under its
+/// plain key, so a store any earlier version fed can hold incremental results
+/// where a non-incremental build looks; the new salt leaves all of them
+/// unreachable (one cold build per store) without moving any store directory.
+const COMPILE_KEYING: &[u8] = b"incremental-marker-v1";
+
+/// The fields every compile key starts with, the keying salt among them, in
+/// one place so a test can hold the salt to the key itself and not only to
+/// the constant.
+fn hash_key_header(
+    hasher: &mut blake3::Hasher,
+    compiler: &[u8],
+    dep_info_format: &[u8],
+    output_kind: &str,
+) {
+    hash_field(hasher, "protocol", PROTOCOL_VERSION.to_string().as_bytes());
+    hash_field(hasher, "compiler", compiler);
+    hash_field(hasher, "dep-info-format", dep_info_format);
+    hash_field(hasher, "keying", COMPILE_KEYING);
+    hash_field(hasher, "output-kind", output_kind.as_bytes());
 }
 
 fn build_identity(invocation: &Invocation) -> Result<Identity> {
@@ -3155,18 +3184,13 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
         "output kind changed".into(),
         digest_bytes(invocation.kind.name().as_bytes()),
     );
+    components.insert("cache keying changed".into(), digest_bytes(COMPILE_KEYING));
     let mut hasher = blake3::Hasher::new();
-    hash_field(
+    hash_key_header(
         &mut hasher,
-        "protocol",
-        PROTOCOL_VERSION.to_string().as_bytes(),
-    );
-    hash_field(&mut hasher, "compiler", &compiler.stdout);
-    hash_field(&mut hasher, "dep-info-format", dep_info_format);
-    hash_field(
-        &mut hasher,
-        "output-kind",
-        invocation.kind.name().as_bytes(),
+        &compiler.stdout,
+        dep_info_format,
+        invocation.kind.name(),
     );
     for arg in &normalized_args {
         hash_field(&mut hasher, "arg", arg.as_bytes());
@@ -3589,7 +3613,15 @@ fn is_relevant_environment_name(name: &str) -> bool {
     // build at a time in front of Cargo. It marks everything inside a hold
     // with the holder's label, by default the name of the folder Cargo was
     // started in, so keying it gave every checkout folder a cache of its own.
+    //
+    // CARGO_INCREMENTAL and CARGO_BUILD_INCREMENTAL (build.incremental) turn
+    // incremental on for Cargo's local units only, and reach the compiler only
+    // as `-C incremental=`, which a compile's key holds as `-Cincremental`: an
+    // incremental result and a plain one never share a key either way. Keyed
+    // by name, an incremental build missed every dependency and build-script
+    // run (Manifold's build host, run_incremental, 2026-11-28).
     const EXCLUDED_CARGO_CONTROL: &[&str] = &[
+        "CARGO_BUILD_INCREMENTAL",
         "CARGO_BUILD_JOBS",
         "CARGO_HOLD_ACTIVE",
         "CARGO_HOLD_LABEL",
@@ -3630,8 +3662,20 @@ fn is_relevant_environment_name(name: &str) -> bool {
     ];
     !BELLOWS_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_CONTROL.contains(&name)
+        && !is_profile_incremental_switch(name)
         && (EXACT_ENVIRONMENT.contains(&name)
             || PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
+}
+
+/// `CARGO_PROFILE_<NAME>_INCREMENTAL` (profile.<name>.incremental set through
+/// the environment) is a third switch for the same thing as CARGO_INCREMENTAL:
+/// it reaches the compiler only as `-C incremental=` on Cargo's local units,
+/// which the key holds as `-Cincremental`. Keyed by name, a build that turned
+/// incremental on this way missed every dependency and build-script run.
+fn is_profile_incremental_switch(name: &str) -> bool {
+    name.strip_prefix("CARGO_PROFILE_")
+        .and_then(|rest| rest.strip_suffix("_INCREMENTAL"))
+        .is_some_and(|profile| !profile.is_empty())
 }
 
 fn hash_field(hasher: &mut blake3::Hasher, name: &str, bytes: &[u8]) {

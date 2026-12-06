@@ -909,7 +909,12 @@ fn target_naming_follows_the_triple() {
 }
 
 #[test]
-fn incremental_invocations_share_the_non_incremental_identity() {
+fn incremental_invocations_share_one_identity_apart_from_non_incremental_ones() {
+    // The session path is scratch state, so every incremental compile of
+    // a crate shares one identity; whether a compile is incremental is
+    // not, so an incremental result never stands in for a
+    // non-incremental one (a gate that builds like CI restored results a
+    // fast-tier incremental probe had published, 2026-10-25).
     let temp = tempfile::tempdir().unwrap();
     let emit = ["--crate-type=rlib", "--emit=dep-info,link"];
     let plain = analyze_with(temp.path(), &emit).unwrap();
@@ -921,9 +926,20 @@ fn incremental_invocations_share_the_non_incremental_identity() {
     let joined = analyze_with(temp.path(), &[emit[0], emit[1], "-Cincremental=/y/incr"]).unwrap();
     assert_eq!(spaced.incremental, Some(PathBuf::from("/x/incr")));
     let normalizer = PathNormalizer::new(vec![]);
-    let args = normalized_compiler_arguments(&plain, &normalizer);
-    assert_eq!(normalized_compiler_arguments(&spaced, &normalizer), args);
-    assert_eq!(normalized_compiler_arguments(&joined, &normalizer), args);
+    let incremental = normalized_compiler_arguments(&spaced, &normalizer);
+    assert_eq!(
+        normalized_compiler_arguments(&joined, &normalizer),
+        incremental
+    );
+    assert_ne!(
+        normalized_compiler_arguments(&plain, &normalizer),
+        incremental
+    );
+    assert!(
+        !incremental
+            .iter()
+            .any(|arg| arg.contains("incr=") || arg.contains("/incr"))
+    );
 }
 
 #[test]
@@ -1443,6 +1459,57 @@ fn compile_keys_leave_out_the_shell_but_build_scripts_keep_it() {
 }
 
 #[test]
+fn cargos_incremental_switches_never_reach_a_key() {
+    // CARGO_INCREMENTAL and CARGO_BUILD_INCREMENTAL (build.incremental) reach
+    // rustc only as `-C incremental=`, which Cargo passes for its local units
+    // alone and the key holds as `-Cincremental`. Keyed by name as well, an
+    // incremental build missed every dependency and build-script run another
+    // build had stored (Manifold's build host, run_incremental, 2026-11-28).
+    for name in [
+        "CARGO_INCREMENTAL",
+        "CARGO_BUILD_INCREMENTAL",
+        "CARGO_PROFILE_RELEASE_INCREMENTAL",
+        "CARGO_PROFILE_TEST_FAST_INCREMENTAL",
+    ] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+    }
+    // Only the profile switch itself: a profile's other settings stay keyed
+    // where they were, and a name that names no profile is not a switch.
+    assert!(is_relevant_environment_name("CARGO_PROFILE_RELEASE_DEBUG"));
+    assert!(!is_profile_incremental_switch("CARGO_PROFILE__INCREMENTAL"));
+    assert!(!is_profile_incremental_switch("CARGO_PROFILE_INCREMENTAL"));
+    let normalizer = PathNormalizer::new(Vec::new());
+    let vars = |incremental: &[(&str, &str)]| {
+        let mut vars = vec![("RUSTFLAGS".to_string(), "-Dwarnings".to_string())];
+        vars.extend(
+            incremental
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+        vars
+    };
+    let plain = relevant_environment_of(vars(&[]), &normalizer, false);
+    for incremental in [
+        &[("CARGO_BUILD_INCREMENTAL", "true")][..],
+        &[("CARGO_INCREMENTAL", "1")],
+        &[("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")],
+        &[
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+        ],
+    ] {
+        // A build-script run's environment and a compile's are the same.
+        let set = relevant_environment_of(vars(incremental), &normalizer, false);
+        assert_eq!(set, plain, "{incremental:?}");
+        assert_eq!(
+            without_shell(set, &PathUse::None),
+            without_shell(plain.clone(), &PathUse::None),
+            "{incremental:?}"
+        );
+    }
+}
+
+#[test]
 fn windows_keys_each_variable_in_one_spelling() {
     let normalizer = PathNormalizer::new(Vec::new());
     let vars = || {
@@ -1514,4 +1581,29 @@ fn a_build_schedulers_label_never_reaches_a_key() {
             ["CARGO_PKG_NAME"]
         );
     }
+}
+
+#[test]
+fn every_compile_key_holds_the_keying_salt() {
+    // Results stored before the `-Cincremental` marker hold incremental
+    // compiles under plain keys; this salt is what keeps them from being
+    // found. It changes only deliberately, with a note in docs/protocol.md.
+    assert_eq!(COMPILE_KEYING, b"incremental-marker-v1");
+    // And the key itself holds it: the header build_identity hashes equals the
+    // fields recomputed here with the salt, so dropping the salt from the key
+    // fails this test, not only changing the constant.
+    let mut header = blake3::Hasher::new();
+    hash_key_header(&mut header, b"rustc 1.2.3", b"dep-info", "lib");
+    let mut expected = blake3::Hasher::new();
+    let protocol = PROTOCOL_VERSION.to_string();
+    for (name, bytes) in [
+        ("protocol", protocol.as_bytes()),
+        ("compiler", b"rustc 1.2.3".as_slice()),
+        ("dep-info-format", b"dep-info".as_slice()),
+        ("keying", COMPILE_KEYING),
+        ("output-kind", b"lib".as_slice()),
+    ] {
+        hash_field(&mut expected, name, bytes);
+    }
+    assert_eq!(header.finalize(), expected.finalize());
 }
