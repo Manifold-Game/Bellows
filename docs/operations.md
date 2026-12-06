@@ -60,9 +60,10 @@ client and server must use the same `PROTOCOL_VERSION`. For an upgrade:
 5. Start the daemon and run authenticated `bellows doctor`.
 6. If the protocol changed, start with an empty data directory. Old records are
    rejected rather than trusted. A change of the compile keying salt (see
-   docs/protocol.md) keeps the directory: old records stay valid but are never
-   found again, so expect one cold build per store and plan the upgrade for a
-   quiet window; the budget's collection evicts them over time.
+   docs/protocol.md) keeps the directory: old compile records stay valid but are
+   never found again (build-script run records still are), so expect one cold
+   build per store and plan the upgrade for a quiet window; the budget's
+   collection evicts them over time.
 7. Run one cold canary and one fresh-runner warm canary before restoring normal
    concurrency.
 

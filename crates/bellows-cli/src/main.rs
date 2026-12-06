@@ -3126,6 +3126,22 @@ fn normalized_compiler_arguments(
 /// unreachable (one cold build per store) without moving any store directory.
 const COMPILE_KEYING: &[u8] = b"incremental-marker-v1";
 
+/// The fields every compile key starts with, the keying salt among them, in
+/// one place so a test can hold the salt to the key itself and not only to
+/// the constant.
+fn hash_key_header(
+    hasher: &mut blake3::Hasher,
+    compiler: &[u8],
+    dep_info_format: &[u8],
+    output_kind: &str,
+) {
+    hash_field(hasher, "protocol", PROTOCOL_VERSION.to_string().as_bytes());
+    hash_field(hasher, "compiler", compiler);
+    hash_field(hasher, "dep-info-format", dep_info_format);
+    hash_field(hasher, "keying", COMPILE_KEYING);
+    hash_field(hasher, "output-kind", output_kind.as_bytes());
+}
+
 fn build_identity(invocation: &Invocation) -> Result<Identity> {
     // Cargo can change directory for a manifest or a nested build. Relative
     // rustc arguments and dep-info belong to that invocation's working dir,
@@ -3170,18 +3186,11 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
     );
     components.insert("cache keying changed".into(), digest_bytes(COMPILE_KEYING));
     let mut hasher = blake3::Hasher::new();
-    hash_field(
+    hash_key_header(
         &mut hasher,
-        "protocol",
-        PROTOCOL_VERSION.to_string().as_bytes(),
-    );
-    hash_field(&mut hasher, "compiler", &compiler.stdout);
-    hash_field(&mut hasher, "dep-info-format", dep_info_format);
-    hash_field(&mut hasher, "keying", COMPILE_KEYING);
-    hash_field(
-        &mut hasher,
-        "output-kind",
-        invocation.kind.name().as_bytes(),
+        &compiler.stdout,
+        dep_info_format,
+        invocation.kind.name(),
     );
     for arg in &normalized_args {
         hash_field(&mut hasher, "arg", arg.as_bytes());

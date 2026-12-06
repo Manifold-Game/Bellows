@@ -181,7 +181,7 @@ fn fixture_temp_root() -> &'static Path {
             seen.extend(configs);
         }
         panic!(
-            "every fixture root has a Cargo configuration above it, which the fixtures' Cargo would read: {seen:?};              point TMPDIR (TEMP on Windows) at a directory with no .cargo/config.toml above it"
+            "every fixture root has a Cargo configuration above it, which the fixtures' Cargo would read: {seen:?}; point TMPDIR (TEMP on Windows) at a directory with no .cargo/config.toml above it"
         );
     })
 }
@@ -1679,13 +1679,18 @@ fn an_incremental_result_and_a_non_incremental_one_never_stand_in_for_each_other
         "pub fn value() -> u32 { 2 }",
     )
     .unwrap();
-    build(&f, "0");
+    let plain = build(&f, "0");
+    let stored = decisions(&plain, "fixture");
+    assert!(
+        !stored.is_empty() && stored.iter().all(|d| d == "CACHE MISS"),
+        "the plain build must compile and store the new sources: {}",
+        stderr(&plain)
+    );
     second_checkout(&mut f, "sixth checkout");
     let incremental = build(&f, "1");
+    let restored = decisions(&incremental, "fixture");
     assert!(
-        !decisions(&incremental, "fixture")
-            .iter()
-            .any(|d| d.contains("HIT")),
+        !restored.is_empty() && !restored.iter().any(|d| d.contains("HIT")),
         "{}",
         stderr(&incremental)
     );

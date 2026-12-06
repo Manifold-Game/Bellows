@@ -22,13 +22,15 @@ migration tests. It must never be inferred from similar JSON shapes.
 Every compile key now holds a keying salt (`COMPILE_KEYING`). Earlier versions
 published an incremental compile under its plain key, so a store they fed can
 hold incremental results (more codegen units) where a non-incremental build
-looks. The salt leaves every result stored before it unreachable instead of
-trusting it. No record format changes and no directory moves: clients and
-servers of protocol 6 still interoperate, results published by older clients
-are simply not found by newer ones, and the first build of each store after
-the upgrade is cold. Incremental compiles hold a bare `-Cincremental` in their
-key; `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL` and
-`CARGO_PROFILE_<NAME>_INCREMENTAL` are out of every key.
+looks. The salt leaves every compile result stored before it unreachable instead
+of trusting it. Build-script runs and declared actions keep their keys: those
+keys are never derived from the compile key. No record format changes and no
+directory moves: clients and servers of protocol 6 still interoperate, compile
+results published by older clients are simply not found by newer ones, and the
+first build of each store after the upgrade is cold. Incremental compiles hold a
+bare `-Cincremental` in their key; `CARGO_INCREMENTAL`,
+`CARGO_BUILD_INCREMENTAL` and `CARGO_PROFILE_<NAME>_INCREMENTAL` are out of
+every key.
 
 ## Version 0.3.15 / protocol 6 (unchanged)
 

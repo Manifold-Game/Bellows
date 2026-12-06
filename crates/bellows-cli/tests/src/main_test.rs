@@ -1589,4 +1589,21 @@ fn every_compile_key_holds_the_keying_salt() {
     // compiles under plain keys; this salt is what keeps them from being
     // found. It changes only deliberately, with a note in docs/protocol.md.
     assert_eq!(COMPILE_KEYING, b"incremental-marker-v1");
+    // And the key itself holds it: the header build_identity hashes equals the
+    // fields recomputed here with the salt, so dropping the salt from the key
+    // fails this test, not only changing the constant.
+    let mut header = blake3::Hasher::new();
+    hash_key_header(&mut header, b"rustc 1.2.3", b"dep-info", "lib");
+    let mut expected = blake3::Hasher::new();
+    let protocol = PROTOCOL_VERSION.to_string();
+    for (name, bytes) in [
+        ("protocol", protocol.as_bytes()),
+        ("compiler", b"rustc 1.2.3".as_slice()),
+        ("dep-info-format", b"dep-info".as_slice()),
+        ("keying", COMPILE_KEYING),
+        ("output-kind", b"lib".as_slice()),
+    ] {
+        hash_field(&mut expected, name, bytes);
+    }
+    assert_eq!(header.finalize(), expected.finalize());
 }
