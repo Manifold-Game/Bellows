@@ -17,6 +17,24 @@ the same bytes differently.
 Backward compatibility can be added later through explicit decoders and
 migration tests. It must never be inferred from similar JSON shapes.
 
+## Key schema (`KEY_SCHEMA`)
+
+`KEY_SCHEMA` (a `const` in `crates/bellows-cli/src/main.rs`) numbers the shape of
+the compile and build-script keys. A changed key means every lane's cache goes
+cold, so a deploy must know when that happens. It is never hashed into a key.
+
+- Bump it whenever any compile or build-script key changes: what is hashed, the
+  keyed or excluded environment names and prefixes, the dep-info format, the remap
+  version, `COMPILE_KEYING`, `PROTOCOL_VERSION`.
+- The test `key_schema_matches_golden` hashes the pure inputs of the key's shape
+  into one digest and compares it, with `KEY_SCHEMA`, to a golden value. A key
+  edit without a bump fails it and prints the new digest; update both in the same
+  commit.
+- Deploys compare `KEY_SCHEMA` between the live and the new source and refuse a
+  difference without `--rekey`.
+- 1 is the schema of origin/main with `incremental-marker-v1`; 2 moves Cargo's
+  network and cache housekeeping variables out of the keyed environment.
+
 ## Unreleased / protocol 6 (unchanged), compile keying `incremental-marker-v1`
 
 Every compile key now holds a keying salt (`COMPILE_KEYING`). Earlier versions

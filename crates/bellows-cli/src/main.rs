@@ -3245,6 +3245,29 @@ fn normalized_compiler_arguments(
     normalized
 }
 
+/// The version of the compile and build-script keys' shape. Bump it whenever
+/// any compile or build-script key changes (what is hashed, a keyed or
+/// excluded environment name, a literal such as the dep-info format or the
+/// remap version), and update the golden digest in `key_schema_matches_golden`
+/// in the same commit: a deploy of a key change cold-starts every lane, so the
+/// deploy tool compares this number between the live and the new source and
+/// refuses a change without `--rekey`. It is deliberately not hashed into any
+/// key.
+///
+/// 1 is the schema before the cargo-control branch (origin/main with
+/// COMPILE_KEYING `incremental-marker-v1`); 2 is that branch's
+/// housekeeping-environment change (`CARGO_NET_*`, `CARGO_HTTP_*` and
+/// `CARGO_CACHE_AUTO_CLEAN_FREQUENCY` out of the keyed environment).
+const KEY_SCHEMA: u32 = 2;
+
+/// The dep-info format every compile key holds. Earlier captures treated every
+/// backslash as a Make escape and could omit the real dependency; a new value
+/// never reuses those compiler manifests.
+const DEP_INFO_FORMAT: &[u8] = b"rustc-space-escape-v5-structured-dep-info";
+
+/// The remap scheme every compile key holds (see [`remap_plan`]).
+const REMAP_KEYING: &[u8] = b"remap-v2:$CARGO_HOME=/bellows/cargo-home;$CHECKOUT=/bellows/checkout;$WORKSPACE=<checkout- or cargo-home-relative>;$TARGET=/bellows/target;$PROFILE=/bellows/profile";
+
 /// A salt every compile key holds. Change it when results stored under the
 /// earlier keying must never be found again. "incremental-marker-v1": before
 /// the `-Cincremental` marker, an incremental compile was published under its
@@ -3325,7 +3348,7 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
     hash_field(
         &mut hasher,
         "remap",
-        b"remap-v2:$CARGO_HOME=/bellows/cargo-home;$CHECKOUT=/bellows/checkout;$WORKSPACE=<checkout- or cargo-home-relative>;$TARGET=/bellows/target;$PROFILE=/bellows/profile",
+        REMAP_KEYING,
     );
     let path_use = path_use(invocation, host_triple(&compiler.stdout).as_deref());
     for (name, value) in compile_environment(&normalizer, &path_use) {
@@ -3749,6 +3772,55 @@ const EXACT_ENVIRONMENT: &[&str] = &[
     "WindowsSDKVersion",
 ];
 
+const EXCLUDED_CARGO_CONTROL: &[&str] = &[
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_BUILD_JOBS",
+    "CARGO_HOLD_ACTIVE",
+    "CARGO_HOLD_LABEL",
+    "CARGO_HOLD_SKIP",
+    "CARGO_INCREMENTAL",
+    "CARGO_MAKEFLAGS",
+    "CARGO_PRIMARY_PACKAGE",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_PROGRESS_WHEN",
+    "CARGO_TERM_PROGRESS_WIDTH",
+    "CARGO_TERM_QUIET",
+    "CARGO_TERM_VERBOSE",
+    "CLIPPY_TERMINAL_WIDTH",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTUP_AUTO_INSTALL",
+    "RUSTUP_TOOLCHAIN_SOURCE",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "RUST_MIN_STACK",
+    "RUST_RECURSION_COUNT",
+    "RUST_TEST_THREADS",
+];
+const PREFIXES: &[&str] = &[
+    "AR_", "CARGO_", "CC_", "CFLAGS", "CLIPPY_", "CPPFLAGS", "CXX_", "CXXFLAGS", "DEP_",
+    "LDFLAGS", "RUST",
+];
+const BELLOWS_CONTROL: &[&str] = &[
+    "BELLOWS_AUTH_TOKEN",
+    "BELLOWS_READ_ONLY",
+    "BELLOWS_DEMO_COMPILE_DELAY_MS",
+    "BELLOWS_EVENT_LOG",
+    "BELLOWS_LOCAL_ONLY",
+    "BELLOWS_MAX_WAIT_MS",
+    "BELLOWS_SERVER",
+    "BELLOWS_STATE_DIR",
+];
+// Cargo's network and cache housekeeping (net.offline, net.retry,
+// http.*, cache.auto-clean-frequency) decide how Cargo fetches and cleans
+// its home, never what a compile produces. Manifold's build host sets
+// CARGO_NET_OFFLINE and CARGO_CACHE_AUTO_CLEAN_FREQUENCY on every job, so
+// keyed, any build without them missed everything a job stored
+// (zvq-boot, job 11294, 2026-12-07).
+const EXCLUDED_CARGO_HOUSEKEEPING: &[&str] =
+    &["CARGO_NET_", "CARGO_HTTP_", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY"];
+
 fn is_relevant_environment_name(name: &str) -> bool {
     // Scheduling, terminal and rustup-proxy bookkeeping never reach rustc's
     // output. A crate that reads one with env!/option_env! is still tracked
@@ -3765,54 +3837,6 @@ fn is_relevant_environment_name(name: &str) -> bool {
     // incremental result and a plain one never share a key either way. Keyed
     // by name, an incremental build missed every dependency and build-script
     // run (Manifold's build host, run_incremental, 2026-11-28).
-    const EXCLUDED_CARGO_CONTROL: &[&str] = &[
-        "CARGO_BUILD_INCREMENTAL",
-        "CARGO_BUILD_JOBS",
-        "CARGO_HOLD_ACTIVE",
-        "CARGO_HOLD_LABEL",
-        "CARGO_HOLD_SKIP",
-        "CARGO_INCREMENTAL",
-        "CARGO_MAKEFLAGS",
-        "CARGO_PRIMARY_PACKAGE",
-        "CARGO_TARGET_TMPDIR",
-        "CARGO_TERM_COLOR",
-        "CARGO_TERM_PROGRESS_WHEN",
-        "CARGO_TERM_PROGRESS_WIDTH",
-        "CARGO_TERM_QUIET",
-        "CARGO_TERM_VERBOSE",
-        "CLIPPY_TERMINAL_WIDTH",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTUP_AUTO_INSTALL",
-        "RUSTUP_TOOLCHAIN_SOURCE",
-        "RUST_BACKTRACE",
-        "RUST_LOG",
-        "RUST_MIN_STACK",
-        "RUST_RECURSION_COUNT",
-        "RUST_TEST_THREADS",
-    ];
-    const PREFIXES: &[&str] = &[
-        "AR_", "CARGO_", "CC_", "CFLAGS", "CLIPPY_", "CPPFLAGS", "CXX_", "CXXFLAGS", "DEP_",
-        "LDFLAGS", "RUST",
-    ];
-    const BELLOWS_CONTROL: &[&str] = &[
-        "BELLOWS_AUTH_TOKEN",
-        "BELLOWS_READ_ONLY",
-        "BELLOWS_DEMO_COMPILE_DELAY_MS",
-        "BELLOWS_EVENT_LOG",
-        "BELLOWS_LOCAL_ONLY",
-        "BELLOWS_MAX_WAIT_MS",
-        "BELLOWS_SERVER",
-        "BELLOWS_STATE_DIR",
-    ];
-    // Cargo's network and cache housekeeping (net.offline, net.retry,
-    // http.*, cache.auto-clean-frequency) decide how Cargo fetches and cleans
-    // its home, never what a compile produces. Manifold's build host sets
-    // CARGO_NET_OFFLINE and CARGO_CACHE_AUTO_CLEAN_FREQUENCY on every job, so
-    // keyed, any build without them missed everything a job stored
-    // (zvq-boot, job 11294, 2026-12-07).
-    const EXCLUDED_CARGO_HOUSEKEEPING: &[&str] =
-        &["CARGO_NET_", "CARGO_HTTP_", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY"];
     !BELLOWS_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_HOUSEKEEPING.iter().any(|prefix| name.starts_with(prefix))
