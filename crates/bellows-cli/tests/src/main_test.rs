@@ -1774,6 +1774,41 @@ fn excludes_per_run_ci_environment_from_static_keys() {
 }
 
 #[test]
+fn cargos_network_and_cache_housekeeping_never_reach_a_key() {
+    // Manifold's build host runs every job with CARGO_NET_OFFLINE=true and
+    // CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never: Cargo's own download and
+    // cache-cleaning settings, which no compile sees. Keyed, a build without
+    // them (a developer's, a warmer's) missed every unit a job had stored
+    // (zv-quality's lane zvq-boot, job 11294, 2026-12-07).
+    for name in [
+        "CARGO_NET_OFFLINE",
+        "CARGO_NET_RETRY",
+        "CARGO_NET_GIT_FETCH_WITH_CLI",
+        "CARGO_HTTP_TIMEOUT",
+        "CARGO_HTTP_MULTIPLEXING",
+        "CARGO_CACHE_AUTO_CLEAN_FREQUENCY",
+    ] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+    }
+    let normalizer = PathNormalizer::new(Vec::new());
+    let vars = |offline: &str, clean: &str| {
+        [
+            ("CARGO_NET_OFFLINE", offline),
+            ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", clean),
+            ("CARGO_PKG_NAME", "demo"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    for case_insensitive in [false, true] {
+        let host = relevant_environment_of(vars("true", "never"), &normalizer, case_insensitive);
+        let other = relevant_environment_of(vars("false", "1 day"), &normalizer, case_insensitive);
+        assert_eq!(host, other);
+    }
+    // Package metadata still reaches the key.
+    assert!(is_relevant_environment_name("CARGO_PKG_NAME"));
+}
+
+#[test]
 fn a_build_schedulers_label_never_reaches_a_key() {
     // cargo-hold marks everything inside a hold with the holder's label:
     // by default the name of the folder Cargo was started in.
