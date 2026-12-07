@@ -2038,7 +2038,7 @@ fn key_schema_fingerprint() -> String {
 #[test]
 fn key_schema_matches_golden() {
     // Replace the placeholder with the digest this test prints when it fails.
-    const GOLDEN: &str = "UNKNOWN-RUN-ON-HOST";
+    const GOLDEN: &str = "7ca3c68587516a797df665db0883f5f2015bc61b5772538d26799061d07a53c7";
     let actual = key_schema_fingerprint();
     assert_eq!(
         (KEY_SCHEMA, actual.as_str()),

@@ -3258,6 +3258,8 @@ fn normalized_compiler_arguments(
 /// COMPILE_KEYING `incremental-marker-v1`); 2 is that branch's
 /// housekeeping-environment change (`CARGO_NET_*`, `CARGO_HTTP_*` and
 /// `CARGO_CACHE_AUTO_CLEAN_FREQUENCY` out of the keyed environment).
+// Read from this source by the deploy gate and by the golden test, never by the binary itself.
+#[cfg_attr(not(test), allow(dead_code))]
 const KEY_SCHEMA: u32 = 2;
 
 /// The dep-info format every compile key holds. Earlier captures treated every
@@ -3325,7 +3327,7 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
     );
     // Earlier captures treated every backslash as a Make escape and could
     // omit the real dependency. Never reuse those compiler manifests.
-    let dep_info_format = b"rustc-space-escape-v5-structured-dep-info";
+    let dep_info_format = DEP_INFO_FORMAT;
     components.insert(
         "dependency parser changed".into(),
         digest_bytes(dep_info_format),
