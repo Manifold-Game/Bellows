@@ -3805,8 +3805,17 @@ fn is_relevant_environment_name(name: &str) -> bool {
         "BELLOWS_SERVER",
         "BELLOWS_STATE_DIR",
     ];
+    // Cargo's network and cache housekeeping (net.offline, net.retry,
+    // http.*, cache.auto-clean-frequency) decide how Cargo fetches and cleans
+    // its home, never what a compile produces. Manifold's build host sets
+    // CARGO_NET_OFFLINE and CARGO_CACHE_AUTO_CLEAN_FREQUENCY on every job, so
+    // keyed, any build without them missed everything a job stored
+    // (zvq-boot, job 11294, 2026-12-07).
+    const EXCLUDED_CARGO_HOUSEKEEPING: &[&str] =
+        &["CARGO_NET_", "CARGO_HTTP_", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY"];
     !BELLOWS_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_CONTROL.contains(&name)
+        && !EXCLUDED_CARGO_HOUSEKEEPING.iter().any(|prefix| name.starts_with(prefix))
         && !is_profile_incremental_switch(name)
         && (EXACT_ENVIRONMENT.contains(&name)
             || PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
