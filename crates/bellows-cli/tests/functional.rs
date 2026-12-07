@@ -321,6 +321,81 @@ fn explicit_target_directories_share_verified_library_outputs() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
 }
 
+/// A fixture whose binary depends on a registry package, already unpacked into
+/// Cargo's home so that no measured build compiles sources written moments
+/// before. Cargo runs rustc for that package in its unpacked folder, not in the
+/// workspace, which is where a relative `CARGO_TARGET_DIR` goes wrong.
+#[cfg(unix)]
+fn registry_fixture() -> Fixture {
+    let f = Fixture::new("", "fn main() { println!(\"{}\", dep::value()); }");
+    depend_on_registry_package(&f);
+    f.lock();
+    checked(
+        f.command("cargo")
+            .args(["build", "--release", "--offline", "--target-dir"])
+            .arg(f.temp.path().join("unpack-target")),
+    );
+    f
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_cargo_target_dir_shares_a_registry_packages_outputs() {
+    // The package compiles in its own folder, so a relative CARGO_TARGET_DIR
+    // resolved against rustc's directory named a root that holds nothing of
+    // the build, and every argument that names the target directory stayed
+    // absolute in the key: the second build missed.
+    let f = registry_fixture();
+    let first = checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", f.workspace.join("target")),
+    );
+    assert_eq!(
+        decisions(&first, "dep"),
+        ["CACHE MISS"],
+        "{}",
+        stderr(&first)
+    );
+    let second = checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", "target/nodefault"),
+    );
+    assert_eq!(
+        decisions(&second, "dep"),
+        ["LOCAL HIT"],
+        "{}",
+        stderr(&second)
+    );
+    assert_eq!(f.value("target/nodefault"), "7");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_target_dir_flag_overrides_an_exported_cargo_target_dir_in_the_key() {
+    // The exported directory holds the build's out-dir but is not its root.
+    let f = registry_fixture();
+    checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .env("CARGO_TARGET_DIR", f.workspace.join("target")),
+    );
+    let second = checked(
+        f.local()
+            .args(["cargo", "build", "--release", "--offline"])
+            .args(["--target-dir", "target/nodefault"])
+            .env("CARGO_TARGET_DIR", f.workspace.join("target")),
+    );
+    assert_eq!(
+        decisions(&second, "dep"),
+        ["LOCAL HIT"],
+        "{}",
+        stderr(&second)
+    );
+    assert_eq!(f.value("target/nodefault"), "7");
+}
+
 /// Every blob in a local cache directory still hashes to its name.
 fn assert_store_intact(cache: &Path) {
     let mut checked = 0;
