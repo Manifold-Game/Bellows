@@ -2964,7 +2964,9 @@ fn infer_target_root(
                 return Some(near.to_path_buf());
             }
             let far_canonical = canonical_base(far.to_path_buf());
-            let holds_protected = protected.iter().any(|root| root.starts_with(&far_canonical));
+            let holds_protected = protected
+                .iter()
+                .any(|root| root.starts_with(&far_canonical));
             let triple_level = near.file_name().is_some_and(looks_like_target_triple);
             if !holds_protected && (named(far) || triple_level) {
                 return Some(far.to_path_buf());

@@ -249,7 +249,10 @@ fn a_custom_target_without_markers_is_its_own_root() {
     let temp = tempfile::tempdir().unwrap();
     let custom = temp.path().join("my_board").join("release").join("deps");
     fs::create_dir_all(&custom).unwrap();
-    assert_eq!(target_root(&custom, None, &[]), Some(temp.path().join("my_board")));
+    assert_eq!(
+        target_root(&custom, None, &[]),
+        Some(temp.path().join("my_board"))
+    );
 }
 
 #[test]
@@ -273,7 +276,10 @@ fn a_cachedir_tag_on_the_triple_level_does_not_make_it_the_root() {
     let lower = bare.join("my_board");
     fs::create_dir_all(lower.join("release/deps")).unwrap();
     fs::write(lower.join("CACHEDIR.TAG"), "").unwrap();
-    assert_eq!(target_root(&lower.join("release/deps"), None, &[]), Some(lower));
+    assert_eq!(
+        target_root(&lower.join("release/deps"), None, &[]),
+        Some(lower)
+    );
 }
 
 #[test]
@@ -307,7 +313,11 @@ fn an_absolute_cargo_target_dir_equal_to_the_lower_level_wins() {
     // The exported root is the triple-named directory itself.
     let out_dir = Path::new("/work/ws/aarch64-apple-darwin/release/deps");
     assert_eq!(
-        target_root(out_dir, Some(Path::new("/work/ws/aarch64-apple-darwin")), &[]),
+        target_root(
+            out_dir,
+            Some(Path::new("/work/ws/aarch64-apple-darwin")),
+            &[]
+        ),
         Some(PathBuf::from("/work/ws/aarch64-apple-darwin"))
     );
 }
