@@ -17,8 +17,8 @@
 //! part of the trusted toolchain boundary, as for declared actions. Only runs
 //! that start from an empty `OUT_DIR` are published.
 use super::{
-    Identity, NotStored, Remote, compiler_identity, hash_field, local_store, normalizer,
-    record_event, relevant_environment, root_bases, state_dir, validate_candidate,
+    Identity, NotStored, Remote, build_script_environment, compiler_identity, hash_field,
+    local_store, normalizer, record_event, root_bases, state_dir, validate_candidate,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use bellows_core::{
@@ -386,6 +386,60 @@ fn cached_run(
     Ok(status)
 }
 
+/// The literal every build-script static key holds. v2: directory inputs
+/// record their listing. A v1 record lists only the files that existed when it
+/// was made, so it must never be found again.
+pub(crate) const KEY_KIND: &[u8] = b"build-script-run-v2";
+
+/// The variables naming the C/C++ drivers a script runs; each one's value is
+/// resolved on PATH and its content joins the key.
+pub(crate) const DRIVER_ENVIRONMENT: &[&str] = &["CC", "CXX", "AR"];
+
+/// The drivers keyed even when no variable names them.
+pub(crate) const DEFAULT_DRIVERS: &[&str] = &["cc", "c++", "ar"];
+
+/// Everything a build-script run's static key holds, already resolved, so the
+/// key is one pure function of these.
+pub(crate) struct StaticKeyInputs<'a> {
+    pub(crate) script_digest: &'a str,
+    pub(crate) args: &'a [OsString],
+    /// The working directory, path-normalized.
+    pub(crate) cwd: &'a str,
+    /// The compiler's version output, when `RUSTC` is set.
+    pub(crate) compiler: Option<&'a [u8]>,
+    /// Each resolved driver name with its content digest.
+    pub(crate) tools: &'a [(String, String)],
+    /// The environment the key holds (a build script keeps the network
+    /// settings: a script may download when it is not offline).
+    pub(crate) environment: &'a BTreeMap<String, String>,
+}
+
+pub(crate) fn static_key(inputs: &StaticKeyInputs) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_field(
+        &mut hasher,
+        "protocol",
+        PROTOCOL_VERSION.to_string().as_bytes(),
+    );
+    hash_field(&mut hasher, "kind", KEY_KIND);
+    hash_field(&mut hasher, "script", inputs.script_digest.as_bytes());
+    for arg in inputs.args {
+        hash_field(&mut hasher, "arg", arg.to_string_lossy().as_bytes());
+    }
+    hash_field(&mut hasher, "cwd", inputs.cwd.as_bytes());
+    if let Some(compiler) = inputs.compiler {
+        hash_field(&mut hasher, "rustc", compiler);
+    }
+    for (driver, digest) in inputs.tools {
+        hash_field(&mut hasher, "tool", driver.as_bytes());
+        hash_field(&mut hasher, "tool-digest", digest.as_bytes());
+    }
+    for (name, value) in inputs.environment {
+        hash_field(&mut hasher, &format!("env:{name}"), value.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 fn identity(real: &Path, args: &[OsString], out_dir: &Path, crate_name: &str) -> Result<Identity> {
     // Cargo runs build scripts in the package directory.
     let workspace = env::current_dir()?.canonicalize()?;
@@ -401,50 +455,33 @@ fn identity(real: &Path, args: &[OsString], out_dir: &Path, crate_name: &str) ->
         checkout.as_deref(),
     );
     let digests = super::digests::Digests::new(&state_dir(&workspace));
-    let mut hasher = blake3::Hasher::new();
-    hash_field(
-        &mut hasher,
-        "protocol",
-        PROTOCOL_VERSION.to_string().as_bytes(),
-    );
-    // v2: directory inputs record their listing. A v1 record lists only the
-    // files that existed when it was made, so it must never be found again.
-    hash_field(&mut hasher, "kind", b"build-script-run-v2");
-    hash_field(&mut hasher, "script", digests.file(real)?.as_bytes());
-    for arg in args {
-        hash_field(&mut hasher, "arg", arg.to_string_lossy().as_bytes());
-    }
-    hash_field(
-        &mut hasher,
-        "cwd",
-        normalizer
-            .normalize(&workspace.to_string_lossy())
-            .as_bytes(),
-    );
-    if let Some(rustc) = env::var_os("RUSTC") {
-        let compiler = compiler_identity(Path::new(&rustc), &state_dir(&workspace))?;
-        hash_field(&mut hasher, "rustc", &compiler.stdout);
-    }
+    let script_digest = digests.file(real)?;
+    let cwd = normalizer.normalize(&workspace.to_string_lossy());
+    let compiler = match env::var_os("RUSTC") {
+        Some(rustc) => Some(compiler_identity(Path::new(&rustc), &state_dir(&workspace))?.stdout),
+        None => None,
+    };
     // The C/C++ drivers `cc`-based scripts run, by content.
     let path_env = env::var("PATH").unwrap_or_default();
-    for driver in ["CC", "CXX", "AR"]
+    let mut tools = Vec::new();
+    for driver in DRIVER_ENVIRONMENT
         .iter()
         .filter_map(|name| env::var(name).ok())
-        .chain(["cc", "c++", "ar"].map(str::to_owned))
+        .chain(DEFAULT_DRIVERS.iter().map(|name| (*name).to_owned()))
     {
         if let Ok(resolved) = super::link::resolve_program(&driver, &path_env, &workspace) {
-            hash_field(&mut hasher, "tool", driver.as_bytes());
-            hash_field(
-                &mut hasher,
-                "tool-digest",
-                digests.file(&resolved)?.as_bytes(),
-            );
+            tools.push((driver, digests.file(&resolved)?.to_string()));
         }
     }
-    for (name, value) in relevant_environment(&normalizer) {
-        hash_field(&mut hasher, &format!("env:{name}"), value.as_bytes());
-    }
-    let static_key = hasher.finalize().to_hex().to_string();
+    let environment = build_script_environment(&normalizer);
+    let static_key = static_key(&StaticKeyInputs {
+        script_digest: &script_digest,
+        args,
+        cwd: &cwd,
+        compiler: compiler.as_deref(),
+        tools: &tools,
+        environment: &environment,
+    });
     let mut pins = vec![(
         format!("{PIN_PREFIX}$WORKSPACE"),
         super::pin_value(

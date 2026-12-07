@@ -27,6 +27,7 @@ mod archive;
 mod build_script;
 mod diagnostics;
 mod digests;
+mod key_schema;
 mod leak;
 mod link;
 mod relay;
@@ -35,10 +36,19 @@ mod sweep;
 mod terminal;
 
 #[derive(Parser, Debug)]
-#[command(name = "bellows", version, about = "Cargo-native remote builds")]
+#[command(
+    name = "bellows",
+    version,
+    about = "Cargo-native remote builds",
+    arg_required_else_help = true,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Print the key schema number (`KEY_SCHEMA`) and the digest of the key shape, and exit.
+    #[arg(long, exclusive = true)]
+    key_schema: bool,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -305,7 +315,16 @@ fn is_wrapper_invocation(args: &[OsString]) -> bool {
 }
 
 fn run_cli() -> Result<i32> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if cli.key_schema {
+        println!("{}", key_schema::key_schema_output());
+        return Ok(0);
+    }
+    // `arg_required_else_help` leaves no way to get here without a command.
+    let Some(command) = cli.command else {
+        return Err(anyhow!("no command given"));
+    };
+    match command {
         Commands::Cargo { arguments } => {
             let command = std::iter::once(OsString::from("cargo"))
                 .chain(arguments)
@@ -3245,6 +3264,32 @@ fn normalized_compiler_arguments(
     normalized
 }
 
+/// The version of the compile and build-script keys' shape. Bump it whenever
+/// any compile or build-script key changes (what is hashed, a keyed or
+/// excluded environment name, a literal such as the dep-info format or the
+/// remap version), and append a row to `KEY_SCHEMA_HISTORY` in
+/// `tests/src/main_test.rs` in the same commit. A changed key means every key
+/// that carried the change misses once in each store, and the unit is rebuilt,
+/// so a deploy compares this number: `bellows --key-schema` of the live binary
+/// against the new source's. It is deliberately not hashed into any key.
+///
+/// 1 is the schema before the cargo-control branch (origin/main with
+/// COMPILE_KEYING `incremental-marker-v1`); 2 is that branch's
+/// housekeeping-environment change (`CARGO_NET_*`, `CARGO_HTTP_*` and
+/// `CARGO_CACHE_AUTO_CLEAN_FREQUENCY` out of the keyed compile environment);
+/// 3 keeps `CARGO_NET_*` and `CARGO_HTTP_*` in the build-script key (a script
+/// may download when it is not offline) and widens the fingerprint to the
+/// key-building functions themselves.
+const KEY_SCHEMA: u32 = 3;
+
+/// The dep-info format every compile key holds. Earlier captures treated every
+/// backslash as a Make escape and could omit the real dependency; a new value
+/// never reuses those compiler manifests.
+const DEP_INFO_FORMAT: &[u8] = b"rustc-space-escape-v5-structured-dep-info";
+
+/// The remap scheme every compile key holds (see [`remap_plan`]).
+const REMAP_KEYING: &[u8] = b"remap-v2:$CARGO_HOME=/bellows/cargo-home;$CHECKOUT=/bellows/checkout;$WORKSPACE=<checkout- or cargo-home-relative>;$TARGET=/bellows/target;$PROFILE=/bellows/profile";
+
 /// A salt every compile key holds. Change it when results stored under the
 /// earlier keying must never be found again. "incremental-marker-v1": before
 /// the `-Cincremental` marker, an incremental compile was published under its
@@ -3267,6 +3312,36 @@ fn hash_key_header(
     hash_field(hasher, "dep-info-format", dep_info_format);
     hash_field(hasher, "keying", COMPILE_KEYING);
     hash_field(hasher, "output-kind", output_kind.as_bytes());
+}
+
+/// A compile's static key from its resolved inputs: the one place the fields
+/// and their order live, so the key-schema fingerprint calls it with fixed
+/// inputs and a change to any field, name or order changes its digest.
+fn compile_static_key(
+    compiler: &[u8],
+    dep_info_format: &[u8],
+    output_kind: &str,
+    args: &[String],
+    environment: &BTreeMap<String, String>,
+    linker: Option<&str>,
+    inputs: &[(String, String)],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_key_header(&mut hasher, compiler, dep_info_format, output_kind);
+    for arg in args {
+        hash_field(&mut hasher, "arg", arg.as_bytes());
+    }
+    hash_field(&mut hasher, "remap", REMAP_KEYING);
+    for (name, value) in environment {
+        hash_field(&mut hasher, &format!("env:{name}"), value.as_bytes());
+    }
+    if let Some(found) = linker {
+        hash_field(&mut hasher, "linker-on-path", found.as_bytes());
+    }
+    for (path, digest) in inputs {
+        hash_field(&mut hasher, &format!("input:{path}"), digest.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn build_identity(invocation: &Invocation) -> Result<Identity> {
@@ -3300,79 +3375,62 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
         "protocol changed".into(),
         digest_bytes(PROTOCOL_VERSION.to_string().as_bytes()),
     );
-    // Earlier captures treated every backslash as a Make escape and could
-    // omit the real dependency. Never reuse those compiler manifests.
-    let dep_info_format = b"rustc-space-escape-v5-structured-dep-info";
     components.insert(
         "dependency parser changed".into(),
-        digest_bytes(dep_info_format),
+        digest_bytes(DEP_INFO_FORMAT),
     );
     components.insert(
         "output kind changed".into(),
         digest_bytes(invocation.kind.name().as_bytes()),
     );
     components.insert("cache keying changed".into(), digest_bytes(COMPILE_KEYING));
-    let mut hasher = blake3::Hasher::new();
-    hash_key_header(
-        &mut hasher,
-        &compiler.stdout,
-        dep_info_format,
-        invocation.kind.name(),
-    );
-    for arg in &normalized_args {
-        hash_field(&mut hasher, "arg", arg.as_bytes());
-    }
-    hash_field(
-        &mut hasher,
-        "remap",
-        b"remap-v2:$CARGO_HOME=/bellows/cargo-home;$CHECKOUT=/bellows/checkout;$WORKSPACE=<checkout- or cargo-home-relative>;$TARGET=/bellows/target;$PROFILE=/bellows/profile",
-    );
     let path_use = path_use(invocation, host_triple(&compiler.stdout).as_deref());
-    for (name, value) in compile_environment(&normalizer, &path_use) {
-        hash_field(&mut hasher, &format!("env:{name}"), value.as_bytes());
+    let environment = compile_environment(&normalizer, &path_use);
+    for (name, value) in &environment {
         components.insert(
             format!("environment changed: {name}"),
             digest_bytes(value.as_bytes()),
         );
     }
+    let mut linker = None;
     if let PathUse::Linker(program) = path_use {
         let path_env = env::var("PATH").unwrap_or_default();
         let found = match link::resolve_program(program, &path_env, &workspace) {
             Ok(path) => format!("{program}:{}", digests.file(&path)?),
             Err(_) => format!("{program}:not on PATH"),
         };
-        hash_field(&mut hasher, "linker-on-path", found.as_bytes());
         components.insert(
             format!("linker on PATH changed: {program}"),
             digest_bytes(found.as_bytes()),
         );
+        linker = Some(found);
     }
     let own_roots = own_roots(&workspace, checkout.as_deref(), &root_normalizer);
     let mut inputs = invocation.explicit_inputs.clone();
     inputs.extend(resolve_static_libraries(invocation, &workspace)?);
     inputs.sort();
     inputs.dedup();
+    let mut input_digests = Vec::new();
     for path in inputs {
         let absolute = canonical_compiler_input(&absolute_path(&path, &workspace), &own_roots)
             .with_context(|| format!("canonicalize compiler input {}", path.display()))?;
         let input_digest = digests.file(&absolute)?;
+        let name = normalizer.normalize(&absolute.to_string_lossy());
         components.insert(
-            format!(
-                "explicit input changed: {}",
-                normalizer.normalize(&absolute.to_string_lossy())
-            ),
+            format!("explicit input changed: {name}"),
             input_digest.clone(),
         );
-        hash_field(
-            &mut hasher,
-            &format!(
-                "input:{}",
-                normalizer.normalize(&absolute.to_string_lossy())
-            ),
-            input_digest.as_bytes(),
-        );
+        input_digests.push((name, input_digest));
     }
-    let static_key = hasher.finalize().to_hex().to_string();
+    let static_key = compile_static_key(
+        &compiler.stdout,
+        DEP_INFO_FORMAT,
+        invocation.kind.name(),
+        &normalized_args,
+        &environment,
+        linker.as_deref(),
+        &input_digests,
+    );
     let source = invocation
         .explicit_inputs
         .first()
@@ -3555,17 +3613,41 @@ fn resolve_static_libraries(invocation: &Invocation, workspace: &Path) -> Result
     Ok(found)
 }
 
-fn relevant_environment(normalizer: &PathNormalizer) -> BTreeMap<String, String> {
-    relevant_environment_of(env::vars(), normalizer, cfg!(windows))
+/// The environment a build-script run's key holds. Unlike a compile's, it keeps
+/// Cargo's network settings (`CARGO_NET_*`, `CARGO_HTTP_*`): Cargo hands its
+/// whole environment to a script, and one may download when it is not offline.
+fn build_script_environment(normalizer: &PathNormalizer) -> BTreeMap<String, String> {
+    environment_of(
+        env::vars(),
+        normalizer,
+        cfg!(windows),
+        is_relevant_build_script_environment_name,
+    )
+}
+
+/// The relevant environment of a compile, which leaves out Cargo's network
+/// settings ([`EXCLUDED_COMPILE_PREFIXES`]).
+fn relevant_environment_of(
+    vars: impl IntoIterator<Item = (String, String)>,
+    normalizer: &PathNormalizer,
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    environment_of(
+        vars,
+        normalizer,
+        case_insensitive,
+        is_relevant_environment_name,
+    )
 }
 
 /// Windows variable names are case-insensitive, and the same variable reaches
 /// a build spelled differently (`Path` from Explorer and PowerShell, `PATH`
 /// from a POSIX shell), so on Windows each name is keyed in one spelling.
-fn relevant_environment_of(
+fn environment_of(
     vars: impl IntoIterator<Item = (String, String)>,
     normalizer: &PathNormalizer,
     case_insensitive: bool,
+    keep: fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
     vars.into_iter()
         .map(|(name, value)| {
@@ -3576,7 +3658,7 @@ fn relevant_environment_of(
             };
             (name, value)
         })
-        .filter(|(name, _)| is_relevant_environment_name(name))
+        .filter(|(name, _)| keep(name))
         .map(|(name, value)| (name, normalizer.normalize(&value)))
         .collect()
 }
@@ -3604,7 +3686,18 @@ fn compile_environment(
     normalizer: &PathNormalizer,
     path_use: &PathUse,
 ) -> BTreeMap<String, String> {
-    let mut environment = without_shell(relevant_environment(normalizer), path_use);
+    compile_environment_of(
+        relevant_environment_of(env::vars(), normalizer, cfg!(windows)),
+        path_use,
+    )
+}
+
+/// [`compile_environment`] over an already filtered environment.
+fn compile_environment_of(
+    relevant: BTreeMap<String, String>,
+    path_use: &PathUse,
+) -> BTreeMap<String, String> {
+    let mut environment = without_shell(relevant, path_use);
     for name in TARGET_DIR_ENVIRONMENT {
         environment.remove(*name);
     }
@@ -3749,7 +3842,66 @@ const EXACT_ENVIRONMENT: &[&str] = &[
     "WindowsSDKVersion",
 ];
 
+const EXCLUDED_CARGO_CONTROL: &[&str] = &[
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_BUILD_JOBS",
+    "CARGO_CACHE_AUTO_CLEAN_FREQUENCY",
+    "CARGO_HOLD_ACTIVE",
+    "CARGO_HOLD_LABEL",
+    "CARGO_HOLD_SKIP",
+    "CARGO_INCREMENTAL",
+    "CARGO_MAKEFLAGS",
+    "CARGO_PRIMARY_PACKAGE",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_PROGRESS_WHEN",
+    "CARGO_TERM_PROGRESS_WIDTH",
+    "CARGO_TERM_QUIET",
+    "CARGO_TERM_VERBOSE",
+    "CLIPPY_TERMINAL_WIDTH",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTUP_AUTO_INSTALL",
+    "RUSTUP_TOOLCHAIN_SOURCE",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "RUST_MIN_STACK",
+    "RUST_RECURSION_COUNT",
+    "RUST_TEST_THREADS",
+];
+const PREFIXES: &[&str] = &[
+    "AR_", "CARGO_", "CC_", "CFLAGS", "CLIPPY_", "CPPFLAGS", "CXX_", "CXXFLAGS", "DEP_", "LDFLAGS",
+    "RUST",
+];
+const BELLOWS_CONTROL: &[&str] = &[
+    "BELLOWS_AUTH_TOKEN",
+    "BELLOWS_READ_ONLY",
+    "BELLOWS_DEMO_COMPILE_DELAY_MS",
+    "BELLOWS_EVENT_LOG",
+    "BELLOWS_LOCAL_ONLY",
+    "BELLOWS_MAX_WAIT_MS",
+    "BELLOWS_SERVER",
+    "BELLOWS_STATE_DIR",
+];
+// Cargo's network settings (net.offline, net.retry, http.*) decide how Cargo
+// fetches, never what a compile produces. Manifold's build host sets
+// CARGO_NET_OFFLINE on every job, so keyed, any build without it missed
+// everything a job stored (zvq-boot, job 11294, 2026-12-07). They are
+// prefixes, and only compile keys leave them out: a build script may download
+// when it is not offline, so its key keeps them. (The cache clean frequency,
+// which no script can use, is an exact name in EXCLUDED_CARGO_CONTROL.)
+const EXCLUDED_COMPILE_PREFIXES: &[&str] = &["CARGO_NET_", "CARGO_HTTP_"];
+
+/// Whether a compile's key holds this variable.
 fn is_relevant_environment_name(name: &str) -> bool {
+    is_relevant_build_script_environment_name(name)
+        && !EXCLUDED_COMPILE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether a build-script run's key holds this variable.
+fn is_relevant_build_script_environment_name(name: &str) -> bool {
     // Scheduling, terminal and rustup-proxy bookkeeping never reach rustc's
     // output. A crate that reads one with env!/option_env! is still tracked
     // exactly through dep-info.
@@ -3765,46 +3917,6 @@ fn is_relevant_environment_name(name: &str) -> bool {
     // incremental result and a plain one never share a key either way. Keyed
     // by name, an incremental build missed every dependency and build-script
     // run (Manifold's build host, run_incremental, 2026-11-28).
-    const EXCLUDED_CARGO_CONTROL: &[&str] = &[
-        "CARGO_BUILD_INCREMENTAL",
-        "CARGO_BUILD_JOBS",
-        "CARGO_HOLD_ACTIVE",
-        "CARGO_HOLD_LABEL",
-        "CARGO_HOLD_SKIP",
-        "CARGO_INCREMENTAL",
-        "CARGO_MAKEFLAGS",
-        "CARGO_PRIMARY_PACKAGE",
-        "CARGO_TARGET_TMPDIR",
-        "CARGO_TERM_COLOR",
-        "CARGO_TERM_PROGRESS_WHEN",
-        "CARGO_TERM_PROGRESS_WIDTH",
-        "CARGO_TERM_QUIET",
-        "CARGO_TERM_VERBOSE",
-        "CLIPPY_TERMINAL_WIDTH",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTUP_AUTO_INSTALL",
-        "RUSTUP_TOOLCHAIN_SOURCE",
-        "RUST_BACKTRACE",
-        "RUST_LOG",
-        "RUST_MIN_STACK",
-        "RUST_RECURSION_COUNT",
-        "RUST_TEST_THREADS",
-    ];
-    const PREFIXES: &[&str] = &[
-        "AR_", "CARGO_", "CC_", "CFLAGS", "CLIPPY_", "CPPFLAGS", "CXX_", "CXXFLAGS", "DEP_",
-        "LDFLAGS", "RUST",
-    ];
-    const BELLOWS_CONTROL: &[&str] = &[
-        "BELLOWS_AUTH_TOKEN",
-        "BELLOWS_READ_ONLY",
-        "BELLOWS_DEMO_COMPILE_DELAY_MS",
-        "BELLOWS_EVENT_LOG",
-        "BELLOWS_LOCAL_ONLY",
-        "BELLOWS_MAX_WAIT_MS",
-        "BELLOWS_SERVER",
-        "BELLOWS_STATE_DIR",
-    ];
     !BELLOWS_CONTROL.contains(&name)
         && !EXCLUDED_CARGO_CONTROL.contains(&name)
         && !is_profile_incremental_switch(name)

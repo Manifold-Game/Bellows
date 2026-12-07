@@ -952,7 +952,7 @@ fn recognizes_rustc_and_clippy_wrapper_invocations() {
 fn cargo_shorthand_accepts_ordinary_cargo_flags() {
     let cli =
         Cli::try_parse_from(["bellows", "cargo", "run", "--release", "-p", "flagship"]).unwrap();
-    let Commands::Cargo { arguments } = cli.command else {
+    let Some(Commands::Cargo { arguments }) = cli.command else {
         panic!("cargo shorthand parsed as the wrong command");
     };
     assert_eq!(
@@ -1774,6 +1774,41 @@ fn excludes_per_run_ci_environment_from_static_keys() {
 }
 
 #[test]
+fn cargos_network_and_cache_housekeeping_never_reach_a_compile_key() {
+    // Manifold's build host runs every job with CARGO_NET_OFFLINE=true and
+    // CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never: Cargo's own download and
+    // cache-cleaning settings, which no compile sees. Keyed, a build without
+    // them (a developer's, a warmer's) missed every unit a job had stored
+    // (zv-quality's lane zvq-boot, job 11294, 2026-12-07).
+    for name in [
+        "CARGO_NET_OFFLINE",
+        "CARGO_NET_RETRY",
+        "CARGO_NET_GIT_FETCH_WITH_CLI",
+        "CARGO_HTTP_TIMEOUT",
+        "CARGO_HTTP_MULTIPLEXING",
+        "CARGO_CACHE_AUTO_CLEAN_FREQUENCY",
+    ] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+    }
+    let normalizer = PathNormalizer::new(Vec::new());
+    let vars = |offline: &str, clean: &str| {
+        [
+            ("CARGO_NET_OFFLINE", offline),
+            ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", clean),
+            ("CARGO_PKG_NAME", "demo"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    for case_insensitive in [false, true] {
+        let host = relevant_environment_of(vars("true", "never"), &normalizer, case_insensitive);
+        let other = relevant_environment_of(vars("false", "1 day"), &normalizer, case_insensitive);
+        assert_eq!(host, other);
+    }
+    // Package metadata still reaches the key.
+    assert!(is_relevant_environment_name("CARGO_PKG_NAME"));
+}
+
+#[test]
 fn a_build_schedulers_label_never_reaches_a_key() {
     // cargo-hold marks everything inside a hold with the holder's label:
     // by default the name of the folder Cargo was started in.
@@ -1825,4 +1860,89 @@ fn every_compile_key_holds_the_keying_salt() {
         hash_field(&mut expected, name, bytes);
     }
     assert_eq!(header.finalize(), expected.finalize());
+}
+
+/// Every key shape that has shipped, oldest first: its `KEY_SCHEMA` and the
+/// digest of [`key_schema::key_schema_fingerprint`] at that schema. A digest never changes
+/// under a number already here; a key change appends a row with
+/// `KEY_SCHEMA + 1`, and `KEY_SCHEMA` itself moves in the same commit.
+const KEY_SCHEMA_HISTORY: &[(u32, &str)] = &[
+    (
+        2,
+        "7ca3c68587516a797df665db0883f5f2015bc61b5772538d26799061d07a53c7",
+    ),
+    (
+        3,
+        "7f19fb29266d7c98d9badf99350e467a9c281016fe026e894f5d52a890549b24",
+    ),
+];
+
+#[test]
+fn key_schema_matches_history() {
+    let actual = key_schema::key_schema_fingerprint();
+    for pair in KEY_SCHEMA_HISTORY.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "KEY_SCHEMA_HISTORY schemas must strictly increase: {} then {}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for (schema, digest) in KEY_SCHEMA_HISTORY {
+        assert!(
+            seen.insert(*digest),
+            "KEY_SCHEMA_HISTORY holds the digest of schema {schema} twice: a new digest needs a new schema number"
+        );
+    }
+    assert_eq!(
+        KEY_SCHEMA_HISTORY.last().copied(),
+        Some((KEY_SCHEMA, actual.as_str())),
+        "the compile or build-script key's shape changed, or KEY_SCHEMA_HISTORY is not current: bump KEY_SCHEMA to {} and append the row ({}, \"{actual}\") to KEY_SCHEMA_HISTORY in the same commit (a row already there never changes); actual digest: {actual}",
+        KEY_SCHEMA + 1,
+        KEY_SCHEMA + 1,
+    );
+}
+
+#[test]
+fn only_build_script_keys_keep_cargos_network_settings() {
+    // A build script may download when Cargo is not offline, so it keeps
+    // CARGO_NET_* and CARGO_HTTP_*; a compile never sees them.
+    let normalizer = PathNormalizer::new(Vec::new());
+    for name in ["CARGO_NET_OFFLINE", "CARGO_HTTP_PROXY", "CARGO_HTTP_CAINFO"] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+        assert!(is_relevant_build_script_environment_name(name), "{name}");
+    }
+    // Housekeeping no script can use is out of both.
+    assert!(!is_relevant_build_script_environment_name(
+        "CARGO_CACHE_AUTO_CLEAN_FREQUENCY"
+    ));
+    let vars = |offline: &str| {
+        [("CARGO_NET_OFFLINE", offline), ("CARGO_PKG_NAME", "demo")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    let script_key = |offline: &str| {
+        let environment = environment_of(
+            vars(offline),
+            &normalizer,
+            false,
+            is_relevant_build_script_environment_name,
+        );
+        build_script::static_key(&build_script::StaticKeyInputs {
+            script_digest: "script",
+            args: &[],
+            cwd: "$WORKSPACE",
+            compiler: None,
+            tools: &[],
+            environment: &environment,
+        })
+    };
+    assert_ne!(script_key("true"), script_key("false"));
+    assert_eq!(script_key("true"), script_key("true"));
+    for case_insensitive in [false, true] {
+        assert_eq!(
+            relevant_environment_of(vars("true"), &normalizer, case_insensitive),
+            relevant_environment_of(vars("false"), &normalizer, case_insensitive)
+        );
+    }
 }

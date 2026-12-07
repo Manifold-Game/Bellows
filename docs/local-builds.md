@@ -55,9 +55,23 @@ at run time (Cargo and nextest set it for test processes) makes such a test
 shareable.
 
 Variables that only schedule or decorate a build are never part of a key:
-Cargo's job count and terminal settings, and the `CARGO_HOLD_*` marks of
+Cargo's job count and terminal settings, the cache clean frequency
+(`CARGO_CACHE_AUTO_CLEAN_FREQUENCY`), and the `CARGO_HOLD_*` marks of
 cargo-hold, a scheduler in front of Cargo whose label is by default the name
-of the folder a build was started in.
+of the folder a build was started in. Cargo's network settings
+(`CARGO_NET_*`, such as `CARGO_NET_OFFLINE`, and `CARGO_HTTP_*`) decide how
+Cargo fetches, not what a compile produces, so they are not part of a compile's
+key either. A build-script run's key keeps them: a script may download when it
+is not offline.
+
+A build or a cache warmer therefore shares build-script runs with the build
+host's jobs only when it sets the same network variables: a run keyed under
+`CARGO_NET_OFFLINE=true` is a miss for a build without it, and the other way
+round (this was part of zv-quality's `zvq-boot` miss). The host's jobs agree
+among themselves, so they are unaffected. Warmers and lanes should match the
+host's setting. Passing `cargo --offline` (the flag) instead of the variable
+`CARGO_NET_OFFLINE=true` gives different keys too: the flag is not in the
+environment a build script sees, so the key does not carry it.
 
 A pinned result is dead weight once its checkout is deleted, as a finished
 git worktree is. The local store records which checkout each pinned result
