@@ -145,14 +145,15 @@ fn a_checkout_found_from_the_crate_root_keeps_cargos_spelling() {
 #[test]
 fn infers_custom_cargo_target_roots_from_deps_outputs() {
     assert_eq!(
-        infer_target_root(Path::new("/tmp/runner-a/release/deps"), None),
+        infer_target_root(Path::new("/tmp/runner-a/release/deps"), None, &[]),
         Some(PathBuf::from("/tmp/runner-a"))
     );
     // The triple level lies between the root and the profile.
     assert_eq!(
         infer_target_root(
             Path::new("/tmp/runner-b/wasm32-unknown-unknown/release/deps"),
-            None
+            None,
+            &[]
         ),
         Some(PathBuf::from("/tmp/runner-b"))
     );
@@ -164,13 +165,14 @@ fn the_target_root_follows_the_out_dir_not_a_relative_cargo_target_dir() {
     // that folder named a directory that holds nothing of this build.
     let out_dir = Path::new("/work/ws/target/nodefault/release/deps");
     assert_eq!(
-        target_root(out_dir, Some(Path::new("target/nodefault"))),
+        target_root(out_dir, Some(Path::new("target/nodefault")), &[]),
         Some(PathBuf::from("/work/ws/target/nodefault"))
     );
     assert_eq!(
         target_root(
             Path::new("/work/ws/target/nodefault/release/build/dep-abc/out"),
-            Some(Path::new("target/nodefault"))
+            Some(Path::new("target/nodefault")),
+            &[]
         ),
         Some(PathBuf::from("/work/ws/target/nodefault"))
     );
@@ -180,12 +182,12 @@ fn the_target_root_follows_the_out_dir_not_a_relative_cargo_target_dir() {
 fn an_absolute_cargo_target_dir_that_does_not_hold_the_out_dir_is_ignored() {
     let out_dir = Path::new("/work/ws/target/release/deps");
     assert_eq!(
-        target_root(out_dir, Some(Path::new("/elsewhere/target"))),
+        target_root(out_dir, Some(Path::new("/elsewhere/target")), &[]),
         Some(PathBuf::from("/work/ws/target"))
     );
     // A sibling whose name only starts like the root does not hold it either.
     assert_eq!(
-        target_root(out_dir, Some(Path::new("/work/ws/tar"))),
+        target_root(out_dir, Some(Path::new("/work/ws/tar")), &[]),
         Some(PathBuf::from("/work/ws/target"))
     );
 }
@@ -195,20 +197,22 @@ fn an_absolute_cargo_target_dir_settles_the_triple_level() {
     // `custom` is no triple's name; the exported root says it is not a root.
     let out_dir = Path::new("/work/ws/out/custom/release/deps");
     assert_eq!(
-        target_root(out_dir, Some(Path::new("/work/ws/out"))),
+        target_root(out_dir, Some(Path::new("/work/ws/out")), &[]),
         Some(PathBuf::from("/work/ws/out"))
     );
     assert_eq!(
         target_root(
             Path::new("/work/ws/target/x86_64-unknown-linux-gnu/release/deps"),
-            Some(Path::new("/work/ws/target"))
+            Some(Path::new("/work/ws/target")),
+            &[]
         ),
         Some(PathBuf::from("/work/ws/target"))
     );
     assert_eq!(
         target_root(
             Path::new("/work/ws/t/aarch64-apple-darwin/debug/deps"),
-            None
+            None,
+            &[]
         ),
         Some(PathBuf::from("/work/ws/t"))
     );
@@ -217,24 +221,117 @@ fn an_absolute_cargo_target_dir_settles_the_triple_level() {
 #[test]
 fn the_directories_tell_a_nested_target_dir_from_a_triple_level() {
     // `--target-dir target/nodefault` under an exported `CARGO_TARGET_DIR=target`:
-    // the exported value holds the out-dir but is not its root. Cargo marks
-    // every root it uses, so the nearest marked directory is.
+    // the exported value holds the out-dir but is not its root. Cargo writes
+    // `.rustc_info.json` into every root it uses, so the nearest directory
+    // holding one is the root. (`CACHEDIR.TAG` marks triple levels too, so it
+    // decides nothing.)
     let temp = tempfile::tempdir().unwrap();
     let outer = temp.path().join("target");
     let inner = outer.join("nodefault");
     let deps = inner.join("release").join("deps");
     fs::create_dir_all(&deps).unwrap();
-    fs::write(outer.join("CACHEDIR.TAG"), "").unwrap();
-    fs::write(inner.join("CACHEDIR.TAG"), "").unwrap();
+    fs::write(outer.join(".rustc_info.json"), "{}").unwrap();
+    fs::write(inner.join(".rustc_info.json"), "{}").unwrap();
     assert_eq!(
-        target_root(&deps, Some(outer.as_path())),
+        target_root(&deps, Some(outer.as_path()), &[]),
         Some(inner.clone())
     );
     // A custom target (a JSON file's stem) is no triple's name; the marker is
     // on the root above it.
     let custom = outer.join("my_board").join("release").join("deps");
     fs::create_dir_all(&custom).unwrap();
-    assert_eq!(target_root(&custom, None), Some(outer));
+    assert_eq!(target_root(&custom, None, &[]), Some(outer));
+}
+
+#[test]
+fn a_custom_target_without_markers_is_its_own_root() {
+    // No marker anywhere and no triple-like name: the lower level stays.
+    let temp = tempfile::tempdir().unwrap();
+    let custom = temp.path().join("my_board").join("release").join("deps");
+    fs::create_dir_all(&custom).unwrap();
+    assert_eq!(target_root(&custom, None, &[]), Some(temp.path().join("my_board")));
+}
+
+#[test]
+fn a_cachedir_tag_on_the_triple_level_does_not_make_it_the_root() {
+    // The layout Cargo writes: the root holds `.rustc_info.json`, the triple
+    // level only `CACHEDIR.TAG`.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("target");
+    let triple = root.join("wasm32-unknown-unknown");
+    let deps = triple.join("release").join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+    fs::write(triple.join("CACHEDIR.TAG"), "").unwrap();
+    assert_eq!(target_root(&deps, None, &[]), Some(root.clone()));
+    // A root with neither marker is found through the triple's name.
+    let bare = temp.path().join("bare");
+    let deps = bare.join("x86_64-pc-windows-msvc/release/deps");
+    fs::create_dir_all(&deps).unwrap();
+    assert_eq!(target_root(&deps, None, &[]), Some(bare.clone()));
+    // A tag on a lower level with a name that is no triple's stays the root.
+    let lower = bare.join("my_board");
+    fs::create_dir_all(lower.join("release/deps")).unwrap();
+    fs::write(lower.join("CACHEDIR.TAG"), "").unwrap();
+    assert_eq!(target_root(&lower.join("release/deps"), None, &[]), Some(lower));
+}
+
+#[test]
+fn a_triple_like_name_never_lifts_the_root_over_the_workspace_or_cargo_home() {
+    // `/home/u/wasm-out` only looks like a triple level; `/home/u` holds the
+    // workspace, so the lower level is the root.
+    let out_dir = Path::new("/home/u/wasm-out/release/deps");
+    let workspace = PathBuf::from("/home/u/ws");
+    assert_eq!(
+        target_root(out_dir, None, std::slice::from_ref(&workspace)),
+        Some(PathBuf::from("/home/u/wasm-out"))
+    );
+    // The same for Cargo's home, and for a parent that is the checkout itself.
+    assert_eq!(
+        target_root(out_dir, None, &[PathBuf::from("/home/u/.cargo")]),
+        Some(PathBuf::from("/home/u/wasm-out"))
+    );
+    assert_eq!(
+        target_root(out_dir, None, &[PathBuf::from("/home/u")]),
+        Some(PathBuf::from("/home/u/wasm-out"))
+    );
+    // A real triple's parent that holds neither is still the root.
+    assert_eq!(
+        target_root(out_dir, None, &[PathBuf::from("/srv/ws")]),
+        Some(PathBuf::from("/home/u"))
+    );
+}
+
+#[test]
+fn an_absolute_cargo_target_dir_equal_to_the_lower_level_wins() {
+    // The exported root is the triple-named directory itself.
+    let out_dir = Path::new("/work/ws/aarch64-apple-darwin/release/deps");
+    assert_eq!(
+        target_root(out_dir, Some(Path::new("/work/ws/aarch64-apple-darwin")), &[]),
+        Some(PathBuf::from("/work/ws/aarch64-apple-darwin"))
+    );
+}
+
+#[test]
+fn rustc_applies_the_last_remap_so_the_longer_root_comes_last() {
+    // `$TARGET` holds the workspace (the working directory), so the
+    // workspace's mapping, the more specific one, must come after it.
+    let workspace = env::current_dir().unwrap().canonicalize().unwrap();
+    let target = workspace.parent().unwrap().to_path_buf();
+    let bases = vec![
+        ("$WORKSPACE".to_owned(), workspace.clone()),
+        ("$TARGET".to_owned(), target),
+    ];
+    let mut identity = test_identity(&workspace);
+    identity.normalizer = PathNormalizer::new(bases.clone());
+    identity.root_normalizer = PathNormalizer::new(bases);
+    let plan = remap_plan(&identity);
+    let position = |virtual_root: &str| {
+        plan.iter()
+            .position(|(_, mapped)| mapped.starts_with(virtual_root))
+            .unwrap()
+    };
+    assert!(position("/bellows/target") < position("/bellows/checkout"));
 }
 
 #[test]
