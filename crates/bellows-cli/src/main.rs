@@ -2654,7 +2654,7 @@ fn normalizer(workspace: &Path, out_dir: &Path, source: Option<&Path>) -> PathNo
 /// `source` is the compile's crate root, which locates its checkout when the
 /// working directory lies outside one (see `compile_checkout`).
 fn root_bases(workspace: &Path, out_dir: &Path, source: Option<&Path>) -> Vec<(String, PathBuf)> {
-    let target = target_root(workspace, out_dir);
+    let target = target_root(out_dir, cargo_target_dir_env().as_deref());
     let mut bases = vec![("$WORKSPACE".into(), workspace.to_path_buf())];
     // The source checkout containing this compile. Nested Cargo builds and
     // path dependencies run rustc from a subdirectory while reading (and
@@ -2832,28 +2832,110 @@ fn canonical_base(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
-fn target_root(workspace: &Path, out_dir: &Path) -> Option<PathBuf> {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|path| absolute_path(&path, workspace))
-        .or_else(|| infer_target_root(out_dir))
+/// The `CARGO_TARGET_DIR` this process sees, as given. Cargo passes it to the
+/// compiler unchanged, so a relative value is relative to Cargo's working
+/// directory, which the compiler's is not (a registry crate compiles in its
+/// own folder).
+fn cargo_target_dir_env() -> Option<PathBuf> {
+    env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
 }
 
-fn infer_target_root(out_dir: &Path) -> Option<PathBuf> {
-    out_dir
+/// The Cargo target directory of a compile. Its `--out-dir` decides: the
+/// `deps`, `build/<unit>` or `examples` folder lies in
+/// `<target>[/<triple>]/<profile>`. `env_target` (`CARGO_TARGET_DIR`) counts
+/// only when it is absolute and holds `out_dir`, and then settles only what
+/// the shape leaves open. A relative value is never resolved, since nothing
+/// here knows the directory Cargo resolved it against. An exported value that
+/// `--target-dir` overrides still holds `out_dir`, so it never beats the shape.
+fn target_root(out_dir: &Path, env_target: Option<&Path>) -> Option<PathBuf> {
+    let out = canonical_base(out_dir.to_path_buf());
+    let env_target = env_target
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| out.starts_with(canonical_base(dir.to_path_buf())));
+    infer_target_root(out_dir, env_target)
+}
+
+/// What Cargo writes into the root of every target directory, and into no
+/// directory below it.
+fn is_cargo_target_root(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file() || dir.join(".rustc_info.json").is_file()
+}
+
+/// Whether `name` is a target triple (`x86_64-unknown-linux-gnu`,
+/// `wasm32-wasip1`), judged by its architecture prefix.
+fn looks_like_target_triple(name: &std::ffi::OsStr) -> bool {
+    const ARCHITECTURES: &[&str] = &[
+        "x86_64",
+        "i386",
+        "i486",
+        "i586",
+        "i686",
+        "aarch64",
+        "arm",
+        "thumb",
+        "wasm",
+        "riscv",
+        "powerpc",
+        "s390x",
+        "mips",
+        "sparc",
+        "loongarch",
+        "hexagon",
+        "nvptx",
+        "bpf",
+        "avr",
+        "msp430",
+        "xtensa",
+        "asmjs",
+        "m68k",
+        "csky",
+    ];
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let mut parts = name.split('-');
+    let architecture = parts.next().unwrap_or_default();
+    parts.next().is_some() && ARCHITECTURES.iter().any(|a| architecture.starts_with(a))
+}
+
+/// The target root above a `deps`, `build` or `examples` output folder: the
+/// folder's parent is the profile directory and the profile's parent the root,
+/// or that directory's parent when a target-triple level lies between. Which
+/// one it is comes from the directories (Cargo marks a root with
+/// `CACHEDIR.TAG`), then from `env_target` naming the upper one, then from the
+/// lower one's name. Without that layout, `env_target`, else the nearest
+/// directory named `target`.
+fn infer_target_root(out_dir: &Path, env_target: Option<&Path>) -> Option<PathBuf> {
+    let profile = out_dir
         .ancestors()
-        .find(|p| p.file_name().is_some_and(|n| n == "target"))
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            // Cargo's --target-dir flag is not exported to rustc as
-            // CARGO_TARGET_DIR. Compiler products still have the stable
-            // <root>/<profile>/deps shape (or <root>/<triple>/<profile>/deps
-            // for cross compilation), so normalize the nearest complete
-            // target subtree even when its directory has a custom name.
-            (out_dir.file_name().is_some_and(|name| name == "deps"))
-                .then(|| out_dir.parent()?.parent().map(Path::to_path_buf))
-                .flatten()
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == "deps" || name == "build" || name == "examples")
         })
+        .and_then(Path::parent);
+    if let Some(near) = profile.and_then(Path::parent) {
+        if is_cargo_target_root(near) {
+            return Some(near.to_path_buf());
+        }
+        if let Some(far) = near.parent() {
+            let named_by_env = env_target.is_some_and(|dir| {
+                canonical_base(dir.to_path_buf()) == canonical_base(far.to_path_buf())
+            });
+            if is_cargo_target_root(far)
+                || named_by_env
+                || near.file_name().is_some_and(looks_like_target_triple)
+            {
+                return Some(far.to_path_buf());
+            }
+        }
+        return Some(near.to_path_buf());
+    }
+    env_target.map(Path::to_path_buf).or_else(|| {
+        out_dir
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "target"))
+            .map(Path::to_path_buf)
+    })
 }
 
 fn absolute_path(path: &Path, workspace: &Path) -> PathBuf {
@@ -3107,7 +3189,8 @@ fn normalized_compiler_arguments(
             || source.as_deref() == Some(arg.as_str())
             || arg.starts_with("--out-dir=")
             || arg.starts_with("--extern=")
-            || arg.starts_with("-Ldependency=");
+            || arg.starts_with("-Ldependency=")
+            || arg.starts_with("-Lnative=");
         normalized.push(if is_path {
             normalizer.normalize(arg)
         } else {
@@ -3258,7 +3341,7 @@ fn build_identity(invocation: &Invocation) -> Result<Identity> {
             &root_normalizer.spellings("$WORKSPACE"),
         ),
     )];
-    if let Some(target) = target_root(&workspace, &invocation.out_dir) {
+    if let Some(target) = target_root(&invocation.out_dir, cargo_target_dir_env().as_deref()) {
         pins.push((
             format!("{PIN_PREFIX}$TARGET"),
             pin_value(

@@ -145,14 +145,109 @@ fn a_checkout_found_from_the_crate_root_keeps_cargos_spelling() {
 #[test]
 fn infers_custom_cargo_target_roots_from_deps_outputs() {
     assert_eq!(
-        infer_target_root(Path::new("/tmp/runner-a/release/deps")),
+        infer_target_root(Path::new("/tmp/runner-a/release/deps"), None),
         Some(PathBuf::from("/tmp/runner-a"))
     );
+    // The triple level lies between the root and the profile.
     assert_eq!(
-        infer_target_root(Path::new(
-            "/tmp/runner-b/wasm32-unknown-unknown/release/deps"
-        )),
-        Some(PathBuf::from("/tmp/runner-b/wasm32-unknown-unknown"))
+        infer_target_root(
+            Path::new("/tmp/runner-b/wasm32-unknown-unknown/release/deps"),
+            None
+        ),
+        Some(PathBuf::from("/tmp/runner-b"))
+    );
+}
+
+#[test]
+fn the_target_root_follows_the_out_dir_not_a_relative_cargo_target_dir() {
+    // A registry crate compiles in its own folder: a relative value joined to
+    // that folder named a directory that holds nothing of this build.
+    let out_dir = Path::new("/work/ws/target/nodefault/release/deps");
+    assert_eq!(
+        target_root(out_dir, Some(Path::new("target/nodefault"))),
+        Some(PathBuf::from("/work/ws/target/nodefault"))
+    );
+    assert_eq!(
+        target_root(
+            Path::new("/work/ws/target/nodefault/release/build/dep-abc/out"),
+            Some(Path::new("target/nodefault"))
+        ),
+        Some(PathBuf::from("/work/ws/target/nodefault"))
+    );
+}
+
+#[test]
+fn an_absolute_cargo_target_dir_that_does_not_hold_the_out_dir_is_ignored() {
+    let out_dir = Path::new("/work/ws/target/release/deps");
+    assert_eq!(
+        target_root(out_dir, Some(Path::new("/elsewhere/target"))),
+        Some(PathBuf::from("/work/ws/target"))
+    );
+    // A sibling whose name only starts like the root does not hold it either.
+    assert_eq!(
+        target_root(out_dir, Some(Path::new("/work/ws/tar"))),
+        Some(PathBuf::from("/work/ws/target"))
+    );
+}
+
+#[test]
+fn an_absolute_cargo_target_dir_settles_the_triple_level() {
+    // `custom` is no triple's name; the exported root says it is not a root.
+    let out_dir = Path::new("/work/ws/out/custom/release/deps");
+    assert_eq!(
+        target_root(out_dir, Some(Path::new("/work/ws/out"))),
+        Some(PathBuf::from("/work/ws/out"))
+    );
+    assert_eq!(
+        target_root(
+            Path::new("/work/ws/target/x86_64-unknown-linux-gnu/release/deps"),
+            Some(Path::new("/work/ws/target"))
+        ),
+        Some(PathBuf::from("/work/ws/target"))
+    );
+    assert_eq!(
+        target_root(Path::new("/work/ws/t/aarch64-apple-darwin/debug/deps"), None),
+        Some(PathBuf::from("/work/ws/t"))
+    );
+}
+
+#[test]
+fn the_directories_tell_a_nested_target_dir_from_a_triple_level() {
+    // `--target-dir target/nodefault` under an exported `CARGO_TARGET_DIR=target`:
+    // the exported value holds the out-dir but is not its root. Cargo marks
+    // every root it uses, so the nearest marked directory is.
+    let temp = tempfile::tempdir().unwrap();
+    let outer = temp.path().join("target");
+    let inner = outer.join("nodefault");
+    let deps = inner.join("release").join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::write(outer.join("CACHEDIR.TAG"), "").unwrap();
+    fs::write(inner.join("CACHEDIR.TAG"), "").unwrap();
+    assert_eq!(target_root(&deps, Some(outer.as_path())), Some(inner.clone()));
+    // A custom target (a JSON file's stem) is no triple's name; the marker is
+    // on the root above it.
+    let custom = outer.join("my_board").join("release").join("deps");
+    fs::create_dir_all(&custom).unwrap();
+    assert_eq!(target_root(&custom, None), Some(outer));
+}
+
+#[test]
+fn the_joined_native_search_path_is_normalized_like_the_dependency_one() {
+    let workspace = Path::new("/work/ws");
+    let mut invocation = test_invocation(&workspace.join("target/release/deps"), &[], vec![]);
+    invocation.args = vec![
+        "-Lnative=/work/ws/target/release/build/sys-abc/out".to_owned(),
+        "-L".to_owned(),
+        "native=/work/ws/native".to_owned(),
+    ];
+    let normalizer = PathNormalizer::new(vec![("$WORKSPACE".to_owned(), workspace.to_path_buf())]);
+    assert_eq!(
+        normalized_compiler_arguments(&invocation, &normalizer),
+        [
+            "-Lnative=$WORKSPACE/target/release/build/sys-abc/out",
+            "-L",
+            "native=$WORKSPACE/native",
+        ]
     );
 }
 
