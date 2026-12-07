@@ -206,7 +206,10 @@ fn an_absolute_cargo_target_dir_settles_the_triple_level() {
         Some(PathBuf::from("/work/ws/target"))
     );
     assert_eq!(
-        target_root(Path::new("/work/ws/t/aarch64-apple-darwin/debug/deps"), None),
+        target_root(
+            Path::new("/work/ws/t/aarch64-apple-darwin/debug/deps"),
+            None
+        ),
         Some(PathBuf::from("/work/ws/t"))
     );
 }
@@ -223,7 +226,10 @@ fn the_directories_tell_a_nested_target_dir_from_a_triple_level() {
     fs::create_dir_all(&deps).unwrap();
     fs::write(outer.join("CACHEDIR.TAG"), "").unwrap();
     fs::write(inner.join("CACHEDIR.TAG"), "").unwrap();
-    assert_eq!(target_root(&deps, Some(outer.as_path())), Some(inner.clone()));
+    assert_eq!(
+        target_root(&deps, Some(outer.as_path())),
+        Some(inner.clone())
+    );
     // A custom target (a JSON file's stem) is no triple's name; the marker is
     // on the root above it.
     let custom = outer.join("my_board").join("release").join("deps");
