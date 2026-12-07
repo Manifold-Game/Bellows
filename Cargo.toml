@@ -22,7 +22,7 @@ clap = { version = "4.6.0", features = ["derive", "env"] }
 fs2 = "0.4.3"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "stream"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 tempfile = "3.24.0"
 tokio = { version = "1.49.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["limit"] }
