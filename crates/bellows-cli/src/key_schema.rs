@@ -20,7 +20,7 @@ fn fixture_invocation() -> Invocation {
         kind: OutputKind::Library,
         naming: Naming::for_target(None),
         stems: vec!["fixture-abc".into(), "libfixture-abc".into()],
-        expected_names: vec![],
+        expected_names: BTreeSet::new(),
         explicit_inputs: vec![PathBuf::from("/work/ws/src/lib.rs")],
         proc_macros: vec![],
         incremental: None,
