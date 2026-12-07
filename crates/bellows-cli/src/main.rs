@@ -27,6 +27,7 @@ mod archive;
 mod build_script;
 mod diagnostics;
 mod digests;
+mod key_schema;
 mod leak;
 mod link;
 mod relay;
@@ -43,7 +44,7 @@ mod terminal;
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Print the key schema number (`KEY_SCHEMA`) of this binary and exit.
+    /// Print the key schema number (`KEY_SCHEMA`) and the digest of the key shape, and exit.
     #[arg(long, exclusive = true)]
     key_schema: bool,
     #[command(subcommand)]
@@ -313,16 +314,10 @@ fn is_wrapper_invocation(args: &[OsString]) -> bool {
     name == "rustc" || name.starts_with("rustc-") || name == "clippy-driver"
 }
 
-/// What `bellows --key-schema` prints: the number alone, so a deploy tool can
-/// compare the live binary's schema with the new source's.
-fn key_schema_output() -> String {
-    KEY_SCHEMA.to_string()
-}
-
 fn run_cli() -> Result<i32> {
     let cli = Cli::parse();
     if cli.key_schema {
-        println!("{}", key_schema_output());
+        println!("{}", key_schema::key_schema_output());
         return Ok(0);
     }
     // `arg_required_else_help` leaves no way to get here without a command.

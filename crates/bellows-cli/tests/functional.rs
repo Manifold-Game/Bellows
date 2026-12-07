@@ -276,12 +276,16 @@ fn names_a_virtual_root(log: &str) -> bool {
 
 /// A deploy tool asks the live binary for its key schema.
 #[test]
-fn key_schema_flag_prints_the_number_alone() {
+fn key_schema_flag_prints_the_number_and_the_digest() {
     let output = checked(Command::new(BELLOWS).arg("--key-schema"));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.ends_with('\n'), "{text:?}");
-    assert!(text.trim().parse::<u32>().is_ok(), "{text:?}");
     assert_eq!(text.trim().lines().count(), 1, "{text:?}");
+    let fields: Vec<&str> = text.trim().split(' ').collect();
+    assert_eq!(fields.len(), 2, "{text:?}");
+    assert!(fields[0].parse::<u32>().is_ok(), "{text:?}");
+    assert_eq!(fields[1].len(), 64, "{text:?}");
+    assert!(fields[1].bytes().all(|b| b.is_ascii_hexdigit()), "{text:?}");
 }
 
 #[test]

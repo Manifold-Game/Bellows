@@ -64,6 +64,15 @@ Cargo fetches, not what a compile produces, so they are not part of a compile's
 key either. A build-script run's key keeps them: a script may download when it
 is not offline.
 
+A build or a cache warmer therefore shares build-script runs with the build
+host's jobs only when it sets the same network variables: a run keyed under
+`CARGO_NET_OFFLINE=true` is a miss for a build without it, and the other way
+round (this was part of zv-quality's `zvq-boot` miss). The host's jobs agree
+among themselves, so they are unaffected. Warmers and lanes should match the
+host's setting. Passing `cargo --offline` (the flag) instead of the variable
+`CARGO_NET_OFFLINE=true` gives different keys too: the flag is not in the
+environment a build script sees, so the key does not carry it.
+
 A pinned result is dead weight once its checkout is deleted, as a finished
 git worktree is. The local store records which checkout each pinned result
 belongs to, and every local collection (`bellows gc --local` and a build's

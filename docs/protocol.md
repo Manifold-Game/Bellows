@@ -22,9 +22,12 @@ migration tests. It must never be inferred from similar JSON shapes.
 `KEY_SCHEMA` (a `const` in `crates/bellows-cli/src/main.rs`) numbers the shape of
 the compile and build-script keys. When a key changes, every key that carried the
 change misses once in each store and its unit is rebuilt; keys that did not
-change keep their results. `bellows --key-schema` prints the number alone, so a
-deploy can compare the live binary's schema with the new source's. It is never
-hashed into a key.
+change keep their results. `bellows --key-schema` prints two fields on one line,
+`<schema> <digest>`: the number, and the digest the binary computes over the key
+shape (the same fingerprint the history test checks, in
+`crates/bellows-cli/src/key_schema.rs`). A deploy compares both of the live
+binary's against the new build's, and refuses a digest change under the same
+number. Neither is hashed into a key.
 
 - Bump it whenever any compile or build-script key changes: what is hashed, the
   keyed or excluded environment names and prefixes, the dep-info format, the remap
@@ -44,8 +47,9 @@ hashed into a key.
   identity and file digests, `path_use`, the Windows-only library-path removal, the
   path normalizer's base selection, or how the two `identity` functions gather their
   inputs; a change there needs a hand bump. The test's doc comment lists it.
-- Today the only check outside the test is that comparison of `bellows --key-schema`;
-  the deploy tooling that enforces it lives outside this repository.
+- Today the only check outside the test is that comparison of both fields of
+  `bellows --key-schema`; the deploy tooling that does it lives outside this
+  repository.
 - 1 is the schema of origin/main with `incremental-marker-v1`; 2 moves Cargo's
   network and cache housekeeping variables out of the keyed environment; 3 keeps
   `CARGO_NET_*` and `CARGO_HTTP_*` in the build-script key (a script may download
@@ -73,7 +77,7 @@ other build. Compiles and build-script runs whose environment carried one of the
 miss once in each store and are rebuilt; keys that never carried them are
 unchanged. A build-script run's key keeps `CARGO_NET_*` and `CARGO_HTTP_*`, since
 a script may download when it is not offline. `bellows --key-schema` prints the
-resulting key schema number (3).
+resulting key schema number (3) and the key shape's digest.
 
 ## Version 0.3.15 / protocol 6 (unchanged)
 
