@@ -192,29 +192,40 @@ fn an_absolute_cargo_target_dir_that_does_not_hold_the_out_dir_is_ignored() {
     );
 }
 
+/// An absolute path on this platform: `/work/ws` on Unix, `C:/work/ws` on
+/// Windows, where a path without a drive is not absolute and an exported
+/// `CARGO_TARGET_DIR` like it is ignored.
+fn abs(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:{path}"))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
 #[test]
 fn an_absolute_cargo_target_dir_settles_the_triple_level() {
     // `custom` is no triple's name; the exported root says it is not a root.
-    let out_dir = Path::new("/work/ws/out/custom/release/deps");
+    let out_dir = abs("/work/ws/out/custom/release/deps");
     assert_eq!(
-        target_root(out_dir, Some(Path::new("/work/ws/out")), &[]),
-        Some(PathBuf::from("/work/ws/out"))
+        target_root(&out_dir, Some(abs("/work/ws/out").as_path()), &[]),
+        Some(abs("/work/ws/out"))
     );
     assert_eq!(
         target_root(
-            Path::new("/work/ws/target/x86_64-unknown-linux-gnu/release/deps"),
-            Some(Path::new("/work/ws/target")),
+            &abs("/work/ws/target/x86_64-unknown-linux-gnu/release/deps"),
+            Some(abs("/work/ws/target").as_path()),
             &[]
         ),
-        Some(PathBuf::from("/work/ws/target"))
+        Some(abs("/work/ws/target"))
     );
     assert_eq!(
         target_root(
-            Path::new("/work/ws/t/aarch64-apple-darwin/debug/deps"),
+            &abs("/work/ws/t/aarch64-apple-darwin/debug/deps"),
             None,
             &[]
         ),
-        Some(PathBuf::from("/work/ws/t"))
+        Some(abs("/work/ws/t"))
     );
 }
 
@@ -311,14 +322,14 @@ fn a_triple_like_name_never_lifts_the_root_over_the_workspace_or_cargo_home() {
 #[test]
 fn an_absolute_cargo_target_dir_equal_to_the_lower_level_wins() {
     // The exported root is the triple-named directory itself.
-    let out_dir = Path::new("/work/ws/aarch64-apple-darwin/release/deps");
+    let out_dir = abs("/work/ws/aarch64-apple-darwin/release/deps");
     assert_eq!(
         target_root(
-            out_dir,
-            Some(Path::new("/work/ws/aarch64-apple-darwin")),
+            &out_dir,
+            Some(abs("/work/ws/aarch64-apple-darwin").as_path()),
             &[]
         ),
-        Some(PathBuf::from("/work/ws/aarch64-apple-darwin"))
+        Some(abs("/work/ws/aarch64-apple-darwin"))
     );
 }
 
