@@ -3556,8 +3556,22 @@ fn compile_environment(
     normalizer: &PathNormalizer,
     path_use: &PathUse,
 ) -> BTreeMap<String, String> {
-    without_shell(relevant_environment(normalizer), path_use)
+    let mut environment = without_shell(relevant_environment(normalizer), path_use);
+    for name in TARGET_DIR_ENVIRONMENT {
+        environment.remove(*name);
+    }
+    environment
 }
+
+/// Where Cargo puts its outputs. Cargo, not the compiler, reads it: it reaches
+/// a compile only as `--out-dir`, `-L` and the like, which the key holds with
+/// the target directory as `$TARGET`. A crate that reads it with env! or
+/// option_env! is still tracked exactly through dep-info. Keyed by value, a
+/// relative directory (Cargo passes it on unchanged) or an exported one that
+/// `--target-dir` overrides missed every compile against the same build in
+/// another target directory (Bellows#61). Build-script runs keep it: a build
+/// script can read it without declaring so.
+const TARGET_DIR_ENVIRONMENT: &[&str] = &["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
 
 fn without_shell(
     mut environment: BTreeMap<String, String>,
