@@ -2214,7 +2214,7 @@ const KEY_SCHEMA_HISTORY: &[(u32, &str)] = &[
         2,
         "7ca3c68587516a797df665db0883f5f2015bc61b5772538d26799061d07a53c7",
     ),
-    (3, "UNKNOWN-RUN-ON-HOST"),
+    (3, "7f19fb29266d7c98d9badf99350e467a9c281016fe026e894f5d52a890549b24"),
 ];
 
 #[test]

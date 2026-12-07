@@ -39,7 +39,8 @@ mod terminal;
     name = "bellows",
     version,
     about = "Cargo-native remote builds",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     /// Print the key schema number (`KEY_SCHEMA`) of this binary and exit.
