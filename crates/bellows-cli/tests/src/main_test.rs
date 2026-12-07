@@ -952,7 +952,7 @@ fn recognizes_rustc_and_clippy_wrapper_invocations() {
 fn cargo_shorthand_accepts_ordinary_cargo_flags() {
     let cli =
         Cli::try_parse_from(["bellows", "cargo", "run", "--release", "-p", "flagship"]).unwrap();
-    let Commands::Cargo { arguments } = cli.command else {
+    let Some(Commands::Cargo { arguments }) = cli.command else {
         panic!("cargo shorthand parsed as the wrong command");
     };
     assert_eq!(
@@ -1862,27 +1862,44 @@ fn every_compile_key_holds_the_keying_salt() {
     assert_eq!(header.finalize(), expected.finalize());
 }
 
-/// One digest over every pure input of the compile and build-script keys'
-/// shape, so a change to any of them changes the digest and fails
-/// [`key_schema_matches_golden`] until `KEY_SCHEMA` and the golden are updated.
+/// One digest over the compile and build-script keys' shape: the functions
+/// that build both keys, run on fixed inputs, and every constant and list they
+/// read. A change to any of them changes the digest and fails
+/// [`key_schema_matches_history`] until `KEY_SCHEMA` is bumped and a row is
+/// appended to `KEY_SCHEMA_HISTORY`.
 ///
-/// Covered: the key header (`hash_key_header` with fixed inputs, which holds
-/// `PROTOCOL_VERSION` and `COMPILE_KEYING`); the dep-info format and remap
-/// literals; `is_relevant_environment_name` over a sorted list built from every
-/// name and prefix list (`EXACT_ENVIRONMENT`, `EXCLUDED_CARGO_CONTROL`,
-/// `EXCLUDED_CARGO_HOUSEKEEPING`, `BELLOWS_CONTROL`, `PREFIXES` and the profile
-/// incremental switch) plus common names, so adding, removing or moving a name
-/// changes a verdict; `relevant_environment_of` on a fixed environment in both
-/// case modes; `normalized_compiler_arguments` on a fixed invocation;
-/// `hash_field`'s byte layout (every field here goes through it).
+/// Covered:
+/// - `compile_static_key` (the compile key's fields, their names and order:
+///   header, args, remap, environment, linker, inputs) on fixed inputs, and
+///   `hash_key_header` (`PROTOCOL_VERSION`, `COMPILE_KEYING`);
+/// - `build_script::static_key` (its names and order, the `KEY_KIND` literal, the
+///   cwd field, the compiler field, the driver digests, the environment) on
+///   fixed inputs, and the `DRIVER_ENVIRONMENT` and `DEFAULT_DRIVERS` lists;
+/// - `bellows_core::compiler_action_key` on fixed inputs;
+/// - the `DEP_INFO_FORMAT` and `REMAP_KEYING` literals;
+/// - both environment filters (`is_relevant_environment_name` and the
+///   build-script one) over a sorted list built from every name and prefix
+///   list (`EXACT_ENVIRONMENT`, `EXCLUDED_CARGO_CONTROL`,
+///   `EXCLUDED_COMPILE_PREFIXES`, `BELLOWS_CONTROL`, `PREFIXES` and the profile
+///   incremental switch) plus common names, and the lists' own contents;
+/// - `environment_of` on a fixed environment in both case modes and for both
+///   scopes;
+/// - `compile_environment_of` (`TARGET_DIR_ENVIRONMENT`, `SHELL_ENVIRONMENT`,
+///   `without_shell`, every `PathUse`) on a fixed environment;
+/// - `normalized_compiler_arguments` on several fixed invocations (`--extern`,
+///   `-L`, `--out-dir`, `-C metadata`, remap flags, a target, the incremental
+///   and diagnostic-width rules);
+/// - `hash_field`'s byte layout (every field here goes through it).
 ///
-/// Not covered: `remap_plan` (reads the working directory and the file system);
-/// `compile_environment`'s shell and PATH removals (`SHELL_ENVIRONMENT`,
-/// `PathUse`, which read the process environment); the compiler identity, the
-/// explicit-input digests and the linker lookup (file contents); the build-script
-/// key's own inputs in `build_script.rs` beyond the shared environment filter;
-/// the path normalizer's base selection (`root_bases`, `normalizer`), which
-/// reads the file system.
+/// Not covered (a change there needs a `KEY_SCHEMA` bump by hand): the
+/// dependency-info env-dep handling when a compile result is validated;
+/// `remap_plan` (reads the working directory and the file system); the compiler
+/// identity, the explicit-input digests and the linker lookup (file contents);
+/// `path_use`, which picks the `PathUse` of a real invocation;
+/// `without_shell`'s Windows-only `LD_LIBRARY_PATH` and `DYLD_LIBRARY_PATH`
+/// removal (the golden must hold on every platform); the path normalizer's
+/// base selection (`root_bases`, `normalizer`), which reads the file system;
+/// how `build_identity` and `build_script::identity` gather their inputs.
 fn key_schema_fingerprint() -> String {
     let mut hasher = blake3::Hasher::new();
     hash_key_header(&mut hasher, b"compiler 1.2.3", DEP_INFO_FORMAT, "lib");
@@ -1895,6 +1912,8 @@ fn key_schema_fingerprint() -> String {
         "RUSTFLAGS",
         "CARGO_PKG_NAME",
         "CARGO_NET_OFFLINE",
+        "CARGO_HTTP_PROXY",
+        "CARGO_CACHE_AUTO_CLEAN_FREQUENCY",
         "CARGO_PROFILE_TEST_FAST_DEBUG",
         "CARGO_ENCODED_RUSTFLAGS",
         "SOURCE_DATE_EPOCH",
@@ -1932,42 +1951,39 @@ fn key_schema_fingerprint() -> String {
     .iter()
     .map(|name| (*name).to_owned())
     .collect();
-    let lists: [&[&str]; 5] = [
-        EXACT_ENVIRONMENT,
-        EXCLUDED_CARGO_CONTROL,
-        EXCLUDED_CARGO_HOUSEKEEPING,
-        BELLOWS_CONTROL,
-        PREFIXES,
+    let lists: [(&str, &[&str]); 9] = [
+        ("exact-environment", EXACT_ENVIRONMENT),
+        ("excluded-cargo-control", EXCLUDED_CARGO_CONTROL),
+        ("excluded-compile-prefixes", EXCLUDED_COMPILE_PREFIXES),
+        ("bellows-control", BELLOWS_CONTROL),
+        ("prefixes", PREFIXES),
+        ("target-dir-environment", TARGET_DIR_ENVIRONMENT),
+        ("shell-environment", SHELL_ENVIRONMENT),
+        ("driver-environment", build_script::DRIVER_ENVIRONMENT),
+        ("default-drivers", build_script::DEFAULT_DRIVERS),
     ];
     // The lists' own contents, so an edit to any entry changes the digest even
     // when no probe name below happens to cover it.
-    let list_names = [
-        "exact-environment",
-        "excluded-cargo-control",
-        "excluded-cargo-housekeeping",
-        "bellows-control",
-        "prefixes",
-    ];
-    for (list_name, list) in list_names.iter().zip(lists) {
+    for (list_name, list) in lists {
         hash_field(&mut hasher, "list", list_name.as_bytes());
         hash_field(&mut hasher, "list-len", &(list.len() as u64).to_le_bytes());
         for entry in list {
             hash_field(&mut hasher, "list-entry", entry.as_bytes());
-        }
-    }
-    for list in lists {
-        for name in list {
-            names.insert((*name).to_owned());
-            names.insert(format!("{name}X"));
+            names.insert((*entry).to_owned());
+            names.insert(format!("{entry}X"));
         }
     }
     for name in &names {
-        let verdict: &[u8] = if is_relevant_environment_name(name) {
-            b"relevant"
-        } else {
-            b"ignored"
-        };
-        hash_field(&mut hasher, &format!("name:{name}"), verdict);
+        for (scope, verdict) in [
+            ("compile", is_relevant_environment_name(name)),
+            (
+                "build-script",
+                is_relevant_build_script_environment_name(name),
+            ),
+        ] {
+            let verdict: &[u8] = if verdict { b"relevant" } else { b"ignored" };
+            hash_field(&mut hasher, &format!("{scope}-name:{name}"), verdict);
+        }
     }
 
     let normalizer =
@@ -1981,12 +1997,17 @@ fn key_schema_fingerprint() -> String {
         ("CARGO_PKG_NAME", "fixture"),
         ("CARGO_NET_OFFLINE", "true"),
         ("CARGO_HTTP_TIMEOUT", "30"),
+        ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"),
         ("CARGO_HOLD_LABEL", "folder"),
         ("CARGO_PROFILE_TEST_FAST_INCREMENTAL", "true"),
         ("CARGO_INCREMENTAL", "1"),
         ("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=native"),
+        ("CARGO_TARGET_DIR", "/work/ws/target"),
         ("OUT_DIR", "/work/ws/target/out"),
         ("HOME", "/home/x"),
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("TZ", "UTC"),
         ("UcrtVersion", "10"),
         ("BELLOWS_SERVER", "http://x"),
     ]
@@ -1994,12 +2015,34 @@ fn key_schema_fingerprint() -> String {
     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
     .collect();
     for case_insensitive in [false, true] {
-        for (name, value) in relevant_environment_of(vars.clone(), &normalizer, case_insensitive) {
-            hash_field(
-                &mut hasher,
-                &format!("env:{case_insensitive}:{name}"),
-                value.as_bytes(),
-            );
+        let compile = relevant_environment_of(vars.clone(), &normalizer, case_insensitive);
+        let build_script = environment_of(
+            vars.clone(),
+            &normalizer,
+            case_insensitive,
+            is_relevant_build_script_environment_name,
+        );
+        for (scope, environment) in [("compile", &compile), ("build-script", &build_script)] {
+            for (name, value) in environment {
+                hash_field(
+                    &mut hasher,
+                    &format!("env:{scope}:{case_insensitive}:{name}"),
+                    value.as_bytes(),
+                );
+            }
+        }
+        for (label, path_use) in [
+            ("none", PathUse::None),
+            ("whole", PathUse::Whole),
+            ("linker", PathUse::Linker("cc")),
+        ] {
+            for (name, value) in compile_environment_of(compile.clone(), &path_use) {
+                hash_field(
+                    &mut hasher,
+                    &format!("compile-env:{label}:{case_insensitive}:{name}"),
+                    value.as_bytes(),
+                );
+            }
         }
     }
 
@@ -2008,41 +2051,250 @@ fn key_schema_fingerprint() -> String {
         &[],
         vec![PathBuf::from("/work/ws/src/lib.rs")],
     );
-    invocation.args = [
-        "--crate-name",
-        "fixture",
-        "/work/ws/src/lib.rs",
-        "--out-dir=/work/ws/target/debug/deps",
-        "-C",
-        "incremental=/work/ws/target/debug/incremental",
-        "--diagnostic-width",
-        "120",
-        "--diagnostic-width=80",
-        "-Cincremental=/work/ws/inc",
-        "--extern",
-        "dep=/work/ws/target/debug/deps/libdep.rlib",
-        "-L",
-        "native=/work/ws/native",
-        "-Ldependency=/work/ws/target/debug/deps",
-        "-Cmetadata=abc",
+    let argument_fixtures: [&[&str]; 4] = [
+        &[
+            "--crate-name",
+            "fixture",
+            "/work/ws/src/lib.rs",
+            "--out-dir=/work/ws/target/debug/deps",
+            "-C",
+            "incremental=/work/ws/target/debug/incremental",
+            "--diagnostic-width",
+            "120",
+            "--diagnostic-width=80",
+            "-Cincremental=/work/ws/inc",
+            "--extern",
+            "dep=/work/ws/target/debug/deps/libdep.rlib",
+            "-L",
+            "native=/work/ws/native",
+            "-Ldependency=/work/ws/target/debug/deps",
+            "-Cmetadata=abc",
+        ],
+        &[
+            "--edition=2024",
+            "/work/ws/src/main.rs",
+            "--crate-type",
+            "bin",
+            "--out-dir",
+            "/work/ws/target/release/deps",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-C",
+            "metadata=def",
+            "-C",
+            "extra-filename=-def",
+            "--extern",
+            "noprelude:a=/work/ws/target/release/deps/liba-def.rmeta",
+            "--extern=b=/work/ws/target/release/deps/libb-def.rlib",
+            "-L",
+            "dependency=/work/ws/target/release/deps",
+        ],
+        &[
+            "--remap-path-prefix",
+            "/work/ws=/bellows/checkout",
+            "--remap-path-prefix=/home/x/.cargo=/bellows/cargo-home",
+            "-Zremap-cwd-prefix=/work/ws",
+            "-C",
+            "link-arg=-fuse-ld=lld",
+            "-Clinker=/usr/bin/cc",
+            "/work/ws/src/lib.rs",
+        ],
+        &[
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "debuginfo=0",
+            "--check-cfg",
+            "cfg(docsrs)",
+            "--cfg",
+            "feature=\"std\"",
+            "-L",
+            "native=/work/ws/target/debug/build/dep-abc/out",
+            "--extern",
+            "dep=/work/ws/target/debug/deps/libdep.so",
+        ],
+    ];
+    for (index, args) in argument_fixtures.iter().enumerate() {
+        invocation.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+        for arg in normalized_compiler_arguments(&invocation, &normalizer) {
+            hash_field(
+                &mut hasher,
+                &format!("normalized-arg:{index}"),
+                arg.as_bytes(),
+            );
+        }
+    }
+
+    // The key functions themselves, on fixed inputs.
+    let compile_environment: BTreeMap<String, String> = [
+        ("CARGO_PKG_NAME", "fixture"),
+        ("RUSTFLAGS", "-Dwarnings"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=native"),
     ]
     .iter()
-    .map(|arg| (*arg).to_owned())
+    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
     .collect();
-    for arg in normalized_compiler_arguments(&invocation, &normalizer) {
-        hash_field(&mut hasher, "normalized-arg", arg.as_bytes());
+    let compile_args: Vec<String> = ["--crate-name", "fixture", "-Cmetadata=abc"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let compile_inputs = [
+        ("$WORKSPACE/src/lib.rs".to_owned(), digest_bytes(b"source")),
+        ("$WORKSPACE/src/other.rs".to_owned(), digest_bytes(b"other")),
+    ];
+    for (label, linker) in [("none", None), ("linker", Some("cc:digest"))] {
+        hash_field(
+            &mut hasher,
+            &format!("compile-static-key:{label}"),
+            compile_static_key(
+                b"compiler 1.2.3",
+                DEP_INFO_FORMAT,
+                "lib",
+                &compile_args,
+                &compile_environment,
+                linker,
+                &compile_inputs,
+            )
+            .as_bytes(),
+        );
     }
+    let script_args = [OsString::from("--flag"), OsString::from("value")];
+    let script_tools = [
+        ("cc".to_owned(), digest_bytes(b"cc")),
+        ("ar".to_owned(), digest_bytes(b"ar")),
+    ];
+    for (label, compiler) in [
+        ("without-compiler", None),
+        ("with-compiler", Some(&b"rustc 1.2.3"[..])),
+    ] {
+        hash_field(
+            &mut hasher,
+            &format!("build-script-static-key:{label}"),
+            build_script::static_key(&build_script::StaticKeyInputs {
+                script_digest: &digest_bytes(b"script"),
+                args: &script_args,
+                cwd: "$WORKSPACE/crate",
+                compiler,
+                tools: &script_tools,
+                environment: &compile_environment,
+            })
+            .as_bytes(),
+        );
+    }
+    hash_field(
+        &mut hasher,
+        "compiler-action-key",
+        compiler_action_key(
+            &digest_bytes(b"static"),
+            &[FileInput {
+                path: "$WORKSPACE/src/lib.rs".into(),
+                digest: digest_bytes(b"source"),
+            }],
+            &[FileInput {
+                path: "/host/tool".into(),
+                digest: digest_bytes(b"tool"),
+            }],
+            &[
+                EnvInput::capture("MODE", Some("release")),
+                EnvInput::capture("UNSET", None),
+            ],
+        )
+        .as_bytes(),
+    );
     hasher.finalize().to_hex().to_string()
 }
 
+/// Every key shape that has shipped, oldest first: its `KEY_SCHEMA` and the
+/// digest of [`key_schema_fingerprint`] at that schema. A digest never changes
+/// under a number already here; a key change appends a row with
+/// `KEY_SCHEMA + 1`, and `KEY_SCHEMA` itself moves in the same commit.
+const KEY_SCHEMA_HISTORY: &[(u32, &str)] = &[
+    (
+        2,
+        "7ca3c68587516a797df665db0883f5f2015bc61b5772538d26799061d07a53c7",
+    ),
+    (3, "UNKNOWN-RUN-ON-HOST"),
+];
+
 #[test]
-fn key_schema_matches_golden() {
-    // Replace the placeholder with the digest this test prints when it fails.
-    const GOLDEN: &str = "7ca3c68587516a797df665db0883f5f2015bc61b5772538d26799061d07a53c7";
+fn key_schema_matches_history() {
     let actual = key_schema_fingerprint();
+    for pair in KEY_SCHEMA_HISTORY.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "KEY_SCHEMA_HISTORY schemas must strictly increase: {} then {}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for (schema, digest) in KEY_SCHEMA_HISTORY {
+        assert!(
+            seen.insert(*digest),
+            "KEY_SCHEMA_HISTORY holds the digest of schema {schema} twice: a new digest needs a new schema number"
+        );
+    }
     assert_eq!(
-        (KEY_SCHEMA, actual.as_str()),
-        (2, GOLDEN),
-        "compile keys changed: bump KEY_SCHEMA and update the golden digest in the same commit (a deploy of a key change cold-starts every lane); actual digest: {actual}"
+        KEY_SCHEMA_HISTORY.last().copied(),
+        Some((KEY_SCHEMA, actual.as_str())),
+        "the compile or build-script key's shape changed, or KEY_SCHEMA_HISTORY is not current: bump KEY_SCHEMA to {} and append the row ({}, \"{actual}\") to KEY_SCHEMA_HISTORY in the same commit (a row already there never changes); actual digest: {actual}",
+        KEY_SCHEMA + 1,
+        KEY_SCHEMA + 1,
     );
+}
+
+#[test]
+fn key_schema_flag_prints_only_the_number() {
+    assert_eq!(key_schema_output(), KEY_SCHEMA.to_string());
+    let cli = Cli::try_parse_from(["bellows", "--key-schema"]).unwrap();
+    assert!(cli.key_schema);
+    assert!(cli.command.is_none());
+    // It stands alone, and an ordinary command leaves it off.
+    assert!(Cli::try_parse_from(["bellows", "--key-schema", "doctor"]).is_err());
+    let cli = Cli::try_parse_from(["bellows", "doctor"]).unwrap();
+    assert!(!cli.key_schema);
+}
+
+#[test]
+fn only_build_script_keys_keep_cargos_network_settings() {
+    // A build script may download when Cargo is not offline, so it keeps
+    // CARGO_NET_* and CARGO_HTTP_*; a compile never sees them.
+    let normalizer = PathNormalizer::new(Vec::new());
+    for name in ["CARGO_NET_OFFLINE", "CARGO_HTTP_PROXY", "CARGO_HTTP_CAINFO"] {
+        assert!(!is_relevant_environment_name(name), "{name}");
+        assert!(is_relevant_build_script_environment_name(name), "{name}");
+    }
+    // Housekeeping no script can use is out of both.
+    assert!(!is_relevant_build_script_environment_name(
+        "CARGO_CACHE_AUTO_CLEAN_FREQUENCY"
+    ));
+    let vars = |offline: &str| {
+        [("CARGO_NET_OFFLINE", offline), ("CARGO_PKG_NAME", "demo")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    let script_key = |offline: &str| {
+        let environment = environment_of(
+            vars(offline),
+            &normalizer,
+            false,
+            is_relevant_build_script_environment_name,
+        );
+        build_script::static_key(&build_script::StaticKeyInputs {
+            script_digest: "script",
+            args: &[],
+            cwd: "$WORKSPACE",
+            compiler: None,
+            tools: &[],
+            environment: &environment,
+        })
+    };
+    assert_ne!(script_key("true"), script_key("false"));
+    assert_eq!(script_key("true"), script_key("true"));
+    for case_insensitive in [false, true] {
+        assert_eq!(
+            relevant_environment_of(vars("true"), &normalizer, case_insensitive),
+            relevant_environment_of(vars("false"), &normalizer, case_insensitive)
+        );
+    }
 }
