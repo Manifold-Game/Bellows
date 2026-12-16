@@ -2827,6 +2827,95 @@ fn collection_dry_runs_change_nothing_and_reuse_is_journaled() {
 }
 
 #[test]
+fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
+    let f = Fixture::new(
+        "pub fn value() -> u32 { 42 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    f.build();
+    let recorded = events(&f);
+    let wrapped = recorded
+        .iter()
+        .filter(|event| event.crate_name == "fixture")
+        .collect::<Vec<_>>();
+    assert!(!wrapped.is_empty());
+    // Every event of a wrapped compile names its unit: the hash in the
+    // library's file name under target/release/deps.
+    assert!(
+        wrapped.iter().all(|event| event.unit_hash.is_some()),
+        "{wrapped:#?}"
+    );
+    let library_hashes = fs::read_dir(f.workspace.join("target/release/deps"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let stem = name.strip_prefix("libfixture-")?;
+            Some(stem.strip_suffix(".rlib")?.to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(library_hashes.len(), 1, "{library_hashes:?}");
+    assert!(
+        wrapped
+            .iter()
+            .any(|event| event.unit_hash.as_deref() == Some(library_hashes[0].as_str()))
+    );
+    // Session events carry none.
+    assert!(
+        recorded
+            .iter()
+            .filter(|event| event.crate_name == "build")
+            .all(|event| event.unit_hash.is_none())
+    );
+
+    let keys = wrapped
+        .iter()
+        .filter(|event| event.kind == "store")
+        .filter_map(|event| event.action_key.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2, "{wrapped:#?}");
+    let absent = "0".repeat(64);
+    let journal = f
+        .cache
+        .join(format!("store-v{PROTOCOL_VERSION}"))
+        .join("access")
+        .join("journal.log");
+    let journal_before = fs::read(&journal).unwrap();
+    let has = |keys: &[&str]| -> Vec<String> {
+        let output = checked(
+            f.command(BELLOWS)
+                .args(["has", "--local", "--cache-dir"])
+                .arg(&f.cache)
+                .args(keys),
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        has(&[&absent, &keys[1], &keys[0]]),
+        [keys[1].clone(), keys[0].clone()]
+    );
+    assert!(has(&[&absent]).is_empty());
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        journal_before,
+        "asking recorded a use"
+    );
+
+    // After a collection evicts everything, nothing is held, and that is not
+    // an error.
+    checked(
+        f.command(BELLOWS)
+            .args(["gc", "--local", "--cache-dir"])
+            .arg(&f.cache)
+            .args(["--max-mb", "0"]),
+    );
+    assert!(has(&[&keys[0], &keys[1]]).is_empty());
+}
+
+#[test]
 fn a_server_lost_during_a_build_is_reported_once() {
     let f = Fixture::new(
         "pub fn value() -> u32 { 42 }",

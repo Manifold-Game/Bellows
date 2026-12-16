@@ -154,6 +154,20 @@ rereads and rehashes every blob it names, off the async workers.
 
 Use `bellows stats` for blob bytes, record counts, candidates, and leases.
 
+`bellows has <action_key>...` prints the keys whose outputs the cache holds now,
+and only reads: it records no use (a key's place in the least-recently-used
+order is not refreshed by asking), writes nothing and changes no file time. In
+server mode it asks this host's L1 store (`$BELLOWS_STATE_DIR/l1-v<N>`, else
+`./.bellows/l1-v<N>`; skipped with `BELLOWS_L1=0`), then the server, with one
+`POST /v1/held-actions` (`{"action_keys": [...]}` answered by `{"held":
+[...]}`, at most 100,000 keys) for the keys L1 lacks. The server scans its
+action records for the keys and checks by stat that every blob a record names
+is present; it does not open or re-hash blobs, and a malformed record counts as
+absent and is left unquarantined. `--local` (or `BELLOWS_LOCAL_ONLY=1`) asks
+the daemonless store (`<cache dir>/store-v<N>`) instead and never the server.
+A store that cannot be read, or an unreachable server (or one older than the
+endpoint), is an error; an absent key is not.
+
 Collection is least recently used. Every publication and every reuse appends
 one line to the store's access journal (`access/`); clients report reuse with
 `POST /v1/actions/{static}/{action}/used`, best effort. A candidate's last use

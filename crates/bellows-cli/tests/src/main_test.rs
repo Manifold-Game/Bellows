@@ -2078,3 +2078,186 @@ fn unit_hash_never_re_keys_a_unit() {
         "2d7c03c39d5869c2f8a796d51fcec0fef33f4bdea71a7156446936a5c1b2cece"
     );
 }
+
+/// Publishes a one-output candidate named `name` into a store at `root`.
+fn publish_for_has(root: &Path, name: &str, fill: u8) -> ActionCandidate {
+    let store = Store::open(root).unwrap();
+    let payload = vec![fill; 64];
+    let digest = digest_bytes(&payload);
+    store.put_blob(&digest, &payload).unwrap();
+    let empty = digest_bytes(b"");
+    store.put_blob(&empty, b"").unwrap();
+    let static_key = digest_bytes(name.as_bytes());
+    let files = vec![FileInput {
+        path: "$WORKSPACE/src/lib.rs".into(),
+        digest: digest_bytes(name.as_bytes()),
+    }];
+    let candidate = ActionCandidate {
+        protocol: PROTOCOL_VERSION,
+        action_key: compiler_action_key(&static_key, &files, &[], &[]),
+        static_key,
+        crate_name: name.into(),
+        created_ms: 1,
+        files,
+        host_files: vec![],
+        env: vec![],
+        artifacts: vec![Artifact {
+            file_name: format!("lib{name}.rlib"),
+            digest,
+            executable: false,
+        }],
+        stdout: StreamArtifact {
+            digest: empty.clone(),
+            len: 0,
+        },
+        stderr: StreamArtifact {
+            digest: empty,
+            len: 0,
+        },
+        proc_macros: vec![],
+        pinned_checkouts: vec![],
+    };
+    store.put_candidate(candidate.clone(), 8).unwrap();
+    candidate
+}
+
+fn has_args() -> ConnectionArgs {
+    ConnectionArgs {
+        server: "http://127.0.0.1:1".into(),
+        token: None,
+    }
+}
+
+fn has_local(cache: &Path, keys: &[&str]) -> Result<Vec<String>> {
+    has_command(true, Some(cache), has_args(), &strings(keys))
+}
+
+#[test]
+fn has_prints_the_held_keys_in_the_order_given_without_repeats() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let first = publish_for_has(&root, "first", 1);
+    let second = publish_for_has(&root, "second", 2);
+    let absent = digest_bytes(b"never published");
+    let held = has_local(
+        temp.path(),
+        &[
+            &second.action_key,
+            &absent,
+            &first.action_key,
+            &second.action_key,
+        ],
+    )
+    .unwrap();
+    assert_eq!(held, [second.action_key.clone(), first.action_key.clone()]);
+    assert!(has_local(temp.path(), &[&absent]).unwrap().is_empty());
+}
+
+#[test]
+fn has_changes_no_use_record_and_no_file_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let candidate = publish_for_has(&root, "quiet", 3);
+    let journal = root.join("access").join("journal.log");
+    let blob = Store::open(&root)
+        .unwrap()
+        .blob_path(&candidate.artifacts[0].digest)
+        .unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+    let mut files = vec![blob.clone(), journal.clone()];
+    files.push(
+        root.join("actions")
+            .join(&candidate.static_key[..2])
+            .join(format!("{}.json", candidate.static_key)),
+    );
+    for path in &files {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
+            .unwrap();
+    }
+    let observe = || {
+        files
+            .iter()
+            .map(|path| {
+                let metadata = fs::metadata(path).unwrap();
+                (
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    metadata.accessed().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = observe();
+    let lines = fs::read_to_string(&journal).unwrap().lines().count();
+    // Reading the journal above moved its own access time; observe again.
+    let before_journal_read = observe();
+    assert_eq!(
+        has_local(temp.path(), &[&candidate.action_key]).unwrap(),
+        [candidate.action_key.clone()]
+    );
+    let after = observe();
+    // Length and modification time never change, for any file.
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!((before.0, before.1), (after.0, after.1));
+    }
+    // The blob is not even opened, so its access time holds everywhere; the
+    // record is read with O_NOATIME on Linux.
+    assert_eq!(before[0].2, after[0].2, "blob atime");
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(before[2].2, after[2].2, "record atime");
+    }
+    // The journal is not read by `has`: its access time is what the test's own
+    // read left, and it holds no new use.
+    assert_eq!(before_journal_read[1].2, after[1].2, "journal atime");
+    assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), lines);
+}
+
+#[test]
+fn has_rejects_malformed_keys_and_reads_a_missing_store_as_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(has_local(temp.path(), &["not-a-key"]).is_err());
+    assert!(has_local(temp.path(), &[&digest_bytes(b"x").to_uppercase()]).is_err());
+    let held = has_local(temp.path(), &[&digest_bytes(b"x")]).unwrap();
+    assert!(held.is_empty());
+    assert!(
+        !temp
+            .path()
+            .join(format!("store-v{PROTOCOL_VERSION}"))
+            .exists(),
+        "asking created the store"
+    );
+}
+
+#[test]
+fn has_fails_on_a_store_it_cannot_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("actions"), b"a file, not a directory").unwrap();
+    assert!(has_local(temp.path(), &[&digest_bytes(b"x")]).is_err());
+}
+
+#[test]
+fn the_server_is_asked_only_about_keys_l1_lacks() {
+    let temp = tempfile::tempdir().unwrap();
+    let l1 = temp.path().join(format!("l1-v{PROTOCOL_VERSION}"));
+    let held = publish_for_has(&l1, "local", 4);
+    let keys = [held.action_key.clone()]
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    // With every key found in L1 no server is needed: the unreachable one
+    // here would fail the call if it were asked.
+    let unreachable = Remote::new("http://127.0.0.1:1", None).unwrap();
+    let found = held_in(Some(&l1), Some(&unreachable), &keys).unwrap();
+    assert_eq!(found, keys);
+    // A key L1 lacks goes to the server, whose failure is an error.
+    let mut more = keys.clone();
+    more.insert(digest_bytes(b"remote only"));
+    assert!(held_in(Some(&l1), Some(&unreachable), &more).is_err());
+    // Without a server, L1 alone answers.
+    assert_eq!(held_in(Some(&l1), None, &more).unwrap(), keys);
+}

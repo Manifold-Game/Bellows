@@ -1,6 +1,7 @@
 pub mod clone;
 pub mod execution;
 mod gc;
+mod held;
 
 pub use clone::{CopyMethod, clone_or_copy};
 pub use gc::GcOptions;
@@ -514,6 +515,19 @@ pub struct ServerStats {
     pub declared_actions: u64,
     #[serde(default)]
     pub archives: u64,
+}
+
+/// Body of `POST /v1/held-actions`: which of these compiler action keys does
+/// the server hold the outputs of now? Read-only: it never records a use.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldActionsRequest {
+    pub action_keys: Vec<String>,
+}
+
+/// The keys of a [`HeldActionsRequest`] whose outputs the server holds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldActionsResponse {
+    pub held: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

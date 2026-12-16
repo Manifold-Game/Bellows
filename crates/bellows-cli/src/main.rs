@@ -2,10 +2,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use bellows_core::{
     ActionCandidate, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord, EnvInput,
     Event, ExecuteRequest, ExecuteResponse, FileInput, GcOptions, GcReport, GcRequest,
-    HealthResponse, LeaseRequest, LeaseResponse, PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer,
-    PinnedCheckout, PlatformIdentity, ServerStats, Store, StreamArtifact, atomic_write,
-    compiler_action_key, declared_action_key, digest_bytes, now_ms, parse_dep_info, rustup_home,
-    sync_parent, temp_sibling, tree_digest, validate_archive_manifest, validate_candidate_manifest,
+    HealthResponse, HeldActionsRequest, HeldActionsResponse, LeaseRequest, LeaseResponse,
+    PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer, PinnedCheckout, PlatformIdentity, ServerStats,
+    Store, StreamArtifact, atomic_write, compiler_action_key, declared_action_key, digest_bytes,
+    now_ms, parse_dep_info, rustup_home, sync_parent, temp_sibling, tree_digest,
+    validate_archive_manifest, validate_candidate_manifest, validate_content_key,
     validate_declared_command, validate_declared_record, validate_relative_path,
 };
 use clap::{Args, Parser, Subcommand};
@@ -208,6 +209,35 @@ enum Commands {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
+    /// Print the given compiler action keys whose outputs the cache holds now.
+    ///
+    /// Read-only: it records no use (an entry's place in least-recently-used
+    /// collection is untouched), writes no index and changes no file's
+    /// modification or access time. Answers for the stores a restore reads, in
+    /// the order it reads them. In server mode (the default) those are this
+    /// checkout's local L1 store (`<state dir>/l1-v<protocol>`, where the state
+    /// dir is BELLOWS_STATE_DIR or `./.bellows`; skipped when BELLOWS_L1=0),
+    /// then the server for the keys L1 lacks (BELLOWS_SERVER, BELLOWS_AUTH_TOKEN
+    /// or --server, --token; an unreachable server, or one without
+    /// /v1/held-actions, is an error). With --local (or BELLOWS_LOCAL_ONLY=1)
+    /// it answers for the daemonless store (`<cache dir>/store-v<protocol>`)
+    /// only. A key is held when its record is valid and every blob the record
+    /// names is present (checked by stat, not re-hashed). Prints each held key
+    /// on its own line, in the order given; exits 0 whether or not any is held.
+    Has {
+        /// Answer for the daemonless local store only, as `bellows local` uses.
+        #[arg(long)]
+        local: bool,
+        /// With --local: the cache directory (as for `bellows local`).
+        #[arg(long, requires = "local")]
+        cache_dir: Option<PathBuf>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
+        /// Compiler action keys: 64 lowercase hex digits, as events and
+        /// `explain` print them.
+        #[arg(required = true, value_name = "ACTION_KEY")]
+        action_keys: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -405,6 +435,20 @@ fn run_cli() -> Result<i32> {
             run_sweep(&targets, grace_hours, dry_run, verbose, json)?;
             Ok(0)
         }
+        Commands::Has {
+            local,
+            cache_dir,
+            connection,
+            action_keys,
+        } => {
+            let held = has_command(local, cache_dir.as_deref(), connection, &action_keys)?;
+            let mut out = std::io::stdout().lock();
+            for key in held {
+                writeln!(out, "{key}")?;
+            }
+            out.flush()?;
+            Ok(0)
+        }
         Commands::Gc {
             max_mb,
             dry_run,
@@ -457,6 +501,78 @@ fn run_cli() -> Result<i32> {
 
 /// Opens a store directory for collection. A directory a running server owns
 /// is only read: the server's own collection coordinates with its uploads.
+/// The given action keys, valid and without repeats, in the order given.
+fn distinct_action_keys(given: &[String]) -> Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for key in given {
+        validate_content_key(key).with_context(|| format!("action key {key:?}"))?;
+        if seen.insert(key.as_str()) {
+            ordered.push(key.clone());
+        }
+    }
+    Ok(ordered)
+}
+
+/// The keys, in the order given, whose outputs the stores a restore reads
+/// hold now (see `bellows has`). Stores are only read: nothing is recorded,
+/// created or touched.
+fn has_command(
+    local: bool,
+    cache_dir: Option<&Path>,
+    connection: ConnectionArgs,
+    given: &[String],
+) -> Result<Vec<String>> {
+    let ordered = distinct_action_keys(given)?;
+    let keys = ordered.iter().cloned().collect::<BTreeSet<_>>();
+    let wrapper_local = env::var("BELLOWS_LOCAL_ONLY").as_deref() == Ok("1");
+    let held = if local || wrapper_local {
+        // `--local` is `bellows local`'s store; with only the wrappers'
+        // BELLOWS_LOCAL_ONLY=1 set it is the checkout's state directory.
+        let state = if !local && cache_dir.is_none() {
+            state_dir(&env::current_dir()?.canonicalize()?)
+        } else {
+            local_state_dir(cache_dir)?
+        };
+        let root = state.join(format!("store-v{PROTOCOL_VERSION}"));
+        Store::holds_actions_at(&root, &keys)
+            .with_context(|| format!("read local store {}", root.display()))?
+    } else {
+        let l1 = if env::var("BELLOWS_L1").as_deref() == Ok("0") {
+            None
+        } else {
+            let workspace = env::current_dir()?.canonicalize()?;
+            Some(state_dir(&workspace).join(format!("l1-v{PROTOCOL_VERSION}")))
+        };
+        let remote = Remote::new(&connection.server, connection.token)?;
+        held_in(l1.as_deref(), Some(&remote), &keys)?
+    };
+    Ok(ordered
+        .into_iter()
+        .filter(|key| held.contains(key))
+        .collect())
+}
+
+/// The keys the L1 store holds, plus those of the rest the server holds. The
+/// server is asked only about keys L1 lacks, as a restore consults it only
+/// after L1 misses.
+fn held_in(
+    l1: Option<&Path>,
+    remote: Option<&Remote>,
+    keys: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut held = match l1 {
+        Some(root) => Store::holds_actions_at(root, keys)
+            .with_context(|| format!("read L1 store {}", root.display()))?,
+        None => BTreeSet::new(),
+    };
+    let rest = keys.difference(&held).cloned().collect::<BTreeSet<_>>();
+    if let (Some(remote), false) = (remote, rest.is_empty()) {
+        held.extend(remote.held_actions(&rest)?);
+    }
+    Ok(held)
+}
+
 fn collect_store_directory(directory: &Path, options: &GcOptions) -> Result<GcReport> {
     if !directory.join("blobs").is_dir() || !directory.join("actions").is_dir() {
         bail!(
@@ -1595,6 +1711,28 @@ impl Remote {
             )))
             .timeout(Duration::from_secs(2))
             .send();
+    }
+
+    /// Which of `keys` the server holds the outputs of now. Read-only on the
+    /// server: it records no use.
+    fn held_actions(&self, keys: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let response = self
+            .auth(self.client.post(format!("{}/v1/held-actions", self.base)))
+            .json(&HeldActionsRequest {
+                action_keys: keys.iter().cloned().collect(),
+            })
+            .send()?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            bail!(
+                "{} does not answer /v1/held-actions: upgrade bellowsd, or use `bellows has --local`",
+                self.base
+            )
+        }
+        let held: HeldActionsResponse = response.error_for_status()?.json()?;
+        Ok(held.held.into_iter().collect())
     }
 
     fn put_candidate(&self, candidate: &ActionCandidate) -> Result<()> {
