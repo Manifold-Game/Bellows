@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bellows_core::{
-    ActionCandidate, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord, EnvInput,
-    Event, ExecuteRequest, ExecuteResponse, FileInput, GcOptions, GcReport, GcRequest,
+    ActionCandidate, ActionPair, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord,
+    EnvInput, Event, ExecuteRequest, ExecuteResponse, FileInput, GcOptions, GcReport, GcRequest,
     HealthResponse, HeldActionsRequest, HeldActionsResponse, LeaseRequest, LeaseResponse,
     PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer, PinnedCheckout, PlatformIdentity, ServerStats,
     Store, StreamArtifact, atomic_write, compiler_action_key, declared_action_key, digest_bytes,
     now_ms, parse_dep_info, rustup_home, sync_parent, temp_sibling, tree_digest,
-    validate_archive_manifest, validate_candidate_manifest, validate_content_key,
-    validate_declared_command, validate_declared_record, validate_relative_path,
+    validate_archive_manifest, validate_candidate_manifest, validate_declared_command,
+    validate_declared_record, validate_relative_path,
 };
 use clap::{Args, Parser, Subcommand};
 use reqwest::StatusCode;
@@ -209,21 +209,26 @@ enum Commands {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
-    /// Print the given compiler action keys whose outputs the cache holds now.
+    /// Print the given `<static_key>:<action_key>` pairs whose outputs the
+    /// cache holds now.
     ///
     /// Read-only: it records no use (an entry's place in least-recently-used
     /// collection is untouched), writes no index and changes no file's
-    /// modification or access time. Answers for the stores a restore reads, in
-    /// the order it reads them. In server mode (the default) those are this
-    /// checkout's local L1 store (`<state dir>/l1-v<protocol>`, where the state
-    /// dir is BELLOWS_STATE_DIR or `./.bellows`; skipped when BELLOWS_L1=0),
-    /// then the server for the keys L1 lacks (BELLOWS_SERVER, BELLOWS_AUTH_TOKEN
-    /// or --server, --token; an unreachable server, or one without
-    /// /v1/held-actions, is an error). With --local (or BELLOWS_LOCAL_ONLY=1)
-    /// it answers for the daemonless store (`<cache dir>/store-v<protocol>`)
-    /// only. A key is held when its record is valid and every blob the record
-    /// names is present (checked by stat, not re-hashed). Prints each held key
-    /// on its own line, in the order given; exits 0 whether or not any is held.
+    /// modification or access time. Each pair reads only its own record
+    /// (`actions/<shard>/<static_key>.json`); the store is never scanned, so a
+    /// bare action key is a usage error (exit 2). Answers for the stores a
+    /// restore reads, in the order it reads them. In server mode (the default)
+    /// those are this checkout's local L1 store (`<state dir>/l1-v<protocol>`,
+    /// where the state dir is BELLOWS_STATE_DIR or `./.bellows`; skipped when
+    /// BELLOWS_L1=0), then the server for the pairs L1 lacks (BELLOWS_SERVER,
+    /// BELLOWS_AUTH_TOKEN or --server, --token; an unreachable server, or one
+    /// without /v1/held-actions, is an error). With --local (or
+    /// BELLOWS_LOCAL_ONLY=1) it answers for the daemonless store
+    /// (`<cache dir>/store-v<protocol>`) only. A pair is held when that record
+    /// is valid, lists the action key, and every blob the action names is
+    /// present (checked by stat, not re-hashed). Prints each held pair on its
+    /// own line as `<static_key>:<action_key>`, in the order given, without
+    /// repeats; exits 0 whether or not any is held.
     Has {
         /// Answer for the daemonless local store only, as `bellows local` uses.
         #[arg(long)]
@@ -233,10 +238,10 @@ enum Commands {
         cache_dir: Option<PathBuf>,
         #[command(flatten)]
         connection: ConnectionArgs,
-        /// Compiler action keys: 64 lowercase hex digits, as events and
-        /// `explain` print them.
-        #[arg(required = true, value_name = "ACTION_KEY")]
-        action_keys: Vec<String>,
+        /// `<static_key>:<action_key>` pairs, each key 64 lowercase hex
+        /// digits; events carry both as `static_key` and `action_key`.
+        #[arg(required = true, value_name = "STATIC_KEY:ACTION_KEY")]
+        actions: Vec<String>,
     },
 }
 
@@ -439,12 +444,22 @@ fn run_cli() -> Result<i32> {
             local,
             cache_dir,
             connection,
-            action_keys,
+            actions,
         } => {
-            let held = has_command(local, cache_dir.as_deref(), connection, &action_keys)?;
+            let ordered = match distinct_action_pairs(&actions) {
+                Ok(ordered) => ordered,
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        terminal::error(terminal::stderr_color(), &format!("{error:#}"))
+                    );
+                    return Ok(2);
+                }
+            };
+            let held = has_command(local, cache_dir.as_deref(), connection, ordered)?;
             let mut out = std::io::stdout().lock();
-            for key in held {
-                writeln!(out, "{key}")?;
+            for pair in held {
+                writeln!(out, "{pair}")?;
             }
             out.flush()?;
             Ok(0)
@@ -499,32 +514,30 @@ fn run_cli() -> Result<i32> {
     }
 }
 
-/// Opens a store directory for collection. A directory a running server owns
-/// is only read: the server's own collection coordinates with its uploads.
-/// The given action keys, valid and without repeats, in the order given.
-fn distinct_action_keys(given: &[String]) -> Result<Vec<String>> {
+/// The given `<static_key>:<action_key>` pairs, valid and without repeats, in
+/// the order given. A bare key, or a malformed half, is an error.
+fn distinct_action_pairs(given: &[String]) -> Result<Vec<ActionPair>> {
     let mut seen = BTreeSet::new();
     let mut ordered = Vec::new();
-    for key in given {
-        validate_content_key(key).with_context(|| format!("action key {key:?}"))?;
-        if seen.insert(key.as_str()) {
-            ordered.push(key.clone());
+    for text in given {
+        let pair = ActionPair::parse(text)?;
+        if seen.insert(pair.clone()) {
+            ordered.push(pair);
         }
     }
     Ok(ordered)
 }
 
-/// The keys, in the order given, whose outputs the stores a restore reads
-/// hold now (see `bellows has`). Stores are only read: nothing is recorded,
-/// created or touched.
+/// The pairs, in the order given, whose outputs the stores a restore reads
+/// hold now (see `bellows has`). Each pair reads only its own static key's
+/// record. Stores are only read: nothing is recorded, created or touched.
 fn has_command(
     local: bool,
     cache_dir: Option<&Path>,
     connection: ConnectionArgs,
-    given: &[String],
-) -> Result<Vec<String>> {
-    let ordered = distinct_action_keys(given)?;
-    let keys = ordered.iter().cloned().collect::<BTreeSet<_>>();
+    ordered: Vec<ActionPair>,
+) -> Result<Vec<ActionPair>> {
+    let pairs = ordered.iter().cloned().collect::<BTreeSet<_>>();
     let wrapper_local = env::var("BELLOWS_LOCAL_ONLY").as_deref() == Ok("1");
     let held = if local || wrapper_local {
         // `--local` is `bellows local`'s store; with only the wrappers'
@@ -535,7 +548,7 @@ fn has_command(
             local_state_dir(cache_dir)?
         };
         let root = state.join(format!("store-v{PROTOCOL_VERSION}"));
-        Store::holds_actions_at(&root, &keys)
+        Store::holds_actions_at(&root, &pairs)
             .with_context(|| format!("read local store {}", root.display()))?
     } else {
         let l1 = if env::var("BELLOWS_L1").as_deref() == Ok("0") {
@@ -545,34 +558,36 @@ fn has_command(
             Some(state_dir(&workspace).join(format!("l1-v{PROTOCOL_VERSION}")))
         };
         let remote = Remote::new(&connection.server, connection.token)?;
-        held_in(l1.as_deref(), Some(&remote), &keys)?
+        held_in(l1.as_deref(), Some(&remote), &pairs)?
     };
     Ok(ordered
         .into_iter()
-        .filter(|key| held.contains(key))
+        .filter(|pair| held.contains(pair))
         .collect())
 }
 
-/// The keys the L1 store holds, plus those of the rest the server holds. The
-/// server is asked only about keys L1 lacks, as a restore consults it only
+/// The pairs the L1 store holds, plus those of the rest the server holds. The
+/// server is asked only about pairs L1 lacks, as a restore consults it only
 /// after L1 misses.
 fn held_in(
     l1: Option<&Path>,
     remote: Option<&Remote>,
-    keys: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+    pairs: &BTreeSet<ActionPair>,
+) -> Result<BTreeSet<ActionPair>> {
     let mut held = match l1 {
-        Some(root) => Store::holds_actions_at(root, keys)
+        Some(root) => Store::holds_actions_at(root, pairs)
             .with_context(|| format!("read L1 store {}", root.display()))?,
         None => BTreeSet::new(),
     };
-    let rest = keys.difference(&held).cloned().collect::<BTreeSet<_>>();
+    let rest = pairs.difference(&held).cloned().collect::<BTreeSet<_>>();
     if let (Some(remote), false) = (remote, rest.is_empty()) {
         held.extend(remote.held_actions(&rest)?);
     }
     Ok(held)
 }
 
+/// Opens a store directory for collection. A directory a running server owns
+/// is only read: the server's own collection coordinates with its uploads.
 fn collect_store_directory(directory: &Path, options: &GcOptions) -> Result<GcReport> {
     if !directory.join("blobs").is_dir() || !directory.join("actions").is_dir() {
         bail!(
@@ -1713,13 +1728,13 @@ impl Remote {
             .send();
     }
 
-    /// Which of `keys` the server holds the outputs of now. Read-only on the
+    /// Which of `pairs` the server holds the outputs of now. Read-only on the
     /// server: it records no use.
-    fn held_actions(&self, keys: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    fn held_actions(&self, pairs: &BTreeSet<ActionPair>) -> Result<BTreeSet<ActionPair>> {
         let response = self
             .auth(self.client.post(format!("{}/v1/held-actions", self.base)))
             .json(&HeldActionsRequest {
-                action_keys: keys.iter().cloned().collect(),
+                actions: pairs.iter().cloned().collect(),
             })
             .send()?;
         if matches!(

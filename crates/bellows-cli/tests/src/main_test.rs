@@ -2128,29 +2128,61 @@ fn has_args() -> ConnectionArgs {
     }
 }
 
-fn has_local(cache: &Path, keys: &[&str]) -> Result<Vec<String>> {
-    has_command(true, Some(cache), has_args(), &strings(keys))
+fn pair_of(candidate: &ActionCandidate) -> ActionPair {
+    ActionPair {
+        static_key: candidate.static_key.clone(),
+        action_key: candidate.action_key.clone(),
+    }
+}
+
+fn has_local(cache: &Path, pairs: &[&ActionPair]) -> Result<Vec<ActionPair>> {
+    has_command(
+        true,
+        Some(cache),
+        has_args(),
+        pairs.iter().map(|pair| (*pair).clone()).collect(),
+    )
+}
+
+fn absent_pair() -> ActionPair {
+    ActionPair {
+        static_key: digest_bytes(b"never published"),
+        action_key: digest_bytes(b"never published either"),
+    }
 }
 
 #[test]
-fn has_prints_the_held_keys_in_the_order_given_without_repeats() {
+fn has_prints_the_held_pairs_in_the_order_given_without_repeats() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
-    let first = publish_for_has(&root, "first", 1);
-    let second = publish_for_has(&root, "second", 2);
-    let absent = digest_bytes(b"never published");
-    let held = has_local(
-        temp.path(),
-        &[
-            &second.action_key,
-            &absent,
-            &first.action_key,
-            &second.action_key,
-        ],
-    )
-    .unwrap();
-    assert_eq!(held, [second.action_key.clone(), first.action_key.clone()]);
+    let first = pair_of(&publish_for_has(&root, "first", 1));
+    let second = pair_of(&publish_for_has(&root, "second", 2));
+    let absent = absent_pair();
+    let given = [
+        second.to_string(),
+        absent.to_string(),
+        first.to_string(),
+        second.to_string(),
+    ];
+    let ordered = distinct_action_pairs(&given).unwrap();
+    assert_eq!(ordered.len(), 3, "the repeat is dropped");
+    let held = has_command(true, Some(temp.path()), has_args(), ordered).unwrap();
+    assert_eq!(held, [second.clone(), first.clone()]);
+    // The printed form is the text that was given.
+    assert_eq!(held[0].to_string(), given[0]);
     assert!(has_local(temp.path(), &[&absent]).unwrap().is_empty());
+}
+
+#[test]
+fn a_bare_key_is_not_a_pair() {
+    let key = digest_bytes(b"x");
+    let error = distinct_action_pairs(&[key.clone()]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("<static_key>:<action_key>"),
+        "{error:#}"
+    );
+    assert!(distinct_action_pairs(&[format!("{key}:nope")]).is_err());
+    assert!(distinct_action_pairs(&[format!("{}:{key}", key.to_uppercase())]).is_err());
 }
 
 #[test]
@@ -2196,8 +2228,8 @@ fn has_changes_no_use_record_and_no_file_time() {
     // Reading the journal above moved its own access time; observe again.
     let before_journal_read = observe();
     assert_eq!(
-        has_local(temp.path(), &[&candidate.action_key]).unwrap(),
-        [candidate.action_key.clone()]
+        has_local(temp.path(), &[&pair_of(&candidate)]).unwrap(),
+        [pair_of(&candidate)]
     );
     let after = observe();
     // Length and modification time never change, for any file.
@@ -2217,11 +2249,9 @@ fn has_changes_no_use_record_and_no_file_time() {
 }
 
 #[test]
-fn has_rejects_malformed_keys_and_reads_a_missing_store_as_empty() {
+fn has_reads_only_the_named_record_and_a_missing_store_is_empty() {
     let temp = tempfile::tempdir().unwrap();
-    assert!(has_local(temp.path(), &["not-a-key"]).is_err());
-    assert!(has_local(temp.path(), &[&digest_bytes(b"x").to_uppercase()]).is_err());
-    let held = has_local(temp.path(), &[&digest_bytes(b"x")]).unwrap();
+    let held = has_local(temp.path(), &[&absent_pair()]).unwrap();
     assert!(held.is_empty());
     assert!(
         !temp
@@ -2229,6 +2259,21 @@ fn has_rejects_malformed_keys_and_reads_a_missing_store_as_empty() {
             .join(format!("store-v{PROTOCOL_VERSION}"))
             .exists(),
         "asking created the store"
+    );
+    // Another record made unreadable does not matter to a pair that names a
+    // different record: no scan.
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let wanted = publish_for_has(&root, "wanted", 5);
+    let other = publish_for_has(&root, "other", 6);
+    let record = root
+        .join("actions")
+        .join(&other.static_key[..2])
+        .join(format!("{}.json", other.static_key));
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    assert_eq!(
+        has_local(temp.path(), &[&pair_of(&wanted)]).unwrap(),
+        [pair_of(&wanted)]
     );
 }
 
@@ -2238,26 +2283,24 @@ fn has_fails_on_a_store_it_cannot_read() {
     let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("actions"), b"a file, not a directory").unwrap();
-    assert!(has_local(temp.path(), &[&digest_bytes(b"x")]).is_err());
+    assert!(has_local(temp.path(), &[&absent_pair()]).is_err());
 }
 
 #[test]
-fn the_server_is_asked_only_about_keys_l1_lacks() {
+fn the_server_is_asked_only_about_pairs_l1_lacks() {
     let temp = tempfile::tempdir().unwrap();
     let l1 = temp.path().join(format!("l1-v{PROTOCOL_VERSION}"));
-    let held = publish_for_has(&l1, "local", 4);
-    let keys = [held.action_key.clone()]
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    // With every key found in L1 no server is needed: the unreachable one
+    let held = pair_of(&publish_for_has(&l1, "local", 4));
+    let pairs = [held.clone()].into_iter().collect::<BTreeSet<_>>();
+    // With every pair found in L1 no server is needed: the unreachable one
     // here would fail the call if it were asked.
     let unreachable = Remote::new("http://127.0.0.1:1", None).unwrap();
-    let found = held_in(Some(&l1), Some(&unreachable), &keys).unwrap();
-    assert_eq!(found, keys);
-    // A key L1 lacks goes to the server, whose failure is an error.
-    let mut more = keys.clone();
-    more.insert(digest_bytes(b"remote only"));
+    let found = held_in(Some(&l1), Some(&unreachable), &pairs).unwrap();
+    assert_eq!(found, pairs);
+    // A pair L1 lacks goes to the server, whose failure is an error.
+    let mut more = pairs.clone();
+    more.insert(absent_pair());
     assert!(held_in(Some(&l1), Some(&unreachable), &more).is_err());
     // Without a server, L1 alone answers.
-    assert_eq!(held_in(Some(&l1), None, &more).unwrap(), keys);
+    assert_eq!(held_in(Some(&l1), None, &more).unwrap(), pairs);
 }

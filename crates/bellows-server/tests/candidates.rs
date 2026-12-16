@@ -205,14 +205,28 @@ fn publish(port: u16, name: &str) -> (String, String, String) {
     (candidate.action_key, static_key, output)
 }
 
-fn held(port: u16, keys: &[&str]) -> (u16, Vec<String>) {
-    let body = serde_json::to_vec(&serde_json::json!({ "action_keys": keys })).unwrap();
+fn held(port: u16, pairs: &[(&str, &str)]) -> (u16, Vec<(String, String)>) {
+    let actions = pairs
+        .iter()
+        .map(|(static_key, action_key)| {
+            serde_json::json!({ "static_key": static_key, "action_key": action_key })
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::to_vec(&serde_json::json!({ "actions": actions })).unwrap();
     let (status, response) = request(port, "POST", "/v1/held-actions", &body);
     let held = serde_json::from_slice::<serde_json::Value>(&response)
         .ok()
         .and_then(|value| value.get("held").cloned())
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| {
+            (
+                entry["static_key"].as_str().unwrap().to_owned(),
+                entry["action_key"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
     (status, held)
 }
 
@@ -225,7 +239,7 @@ fn asking_which_actions_are_held_records_no_use_and_changes_no_time() {
     let data = temp.path().join("store");
     let (_daemon, port) = start_daemon(&data);
     let (present, static_key, output) = publish(port, "present");
-    let (other, _, _) = publish(port, "other");
+    let (other, other_static, _) = publish(port, "other");
     let absent = digest_bytes(b"never published");
 
     let journal = data.join("access").join("journal.log");
@@ -263,15 +277,30 @@ fn asking_which_actions_are_held_records_no_use_and_changes_no_time() {
     };
     let before = observe();
 
-    let (status, held_keys) = held(port, &[&present, &absent, &other, &present]);
+    let (status, held_pairs) = held(
+        port,
+        &[
+            (&static_key, &present),
+            (&static_key, &absent),
+            (&other_static, &other),
+            (&static_key, &present),
+            // A real action key under the wrong static key.
+            (&static_key, &other),
+        ],
+    );
     assert_eq!(status, 200);
-    let mut expected = vec![present.clone(), other.clone()];
+    let mut expected = vec![
+        (static_key.clone(), present.clone()),
+        (other_static.clone(), other.clone()),
+    ];
     expected.sort();
-    assert_eq!(held_keys, expected);
-    assert_eq!(held(port, &[&absent]), (200, vec![]));
+    assert_eq!(held_pairs, expected);
+    assert_eq!(held(port, &[(&static_key, &absent)]), (200, vec![]));
     assert_eq!(held(port, &[]), (200, vec![]));
-    // A key that is not 64 lowercase hex digits is a client error.
-    assert_eq!(held(port, &["nope"]).0, 400);
+    // A key that is not 64 lowercase hex digits is a client error, in either
+    // half of a pair.
+    assert_eq!(held(port, &[("nope", &present)]).0, 400);
+    assert_eq!(held(port, &[(&static_key, "nope")]).0, 400);
 
     // Lengths and modification times are exactly as they were, and so is the
     // journal's access time: nothing read or recorded it. The blob is not

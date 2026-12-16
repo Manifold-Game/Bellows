@@ -250,7 +250,7 @@ still use consistent checkout layouts for the best hit rate.
 | `bellows remote run` | Schedule the same declared action on an authenticated executor |
 | `bellows analyze snapshot/compare` | Explain advisory source/API and downstream impact |
 | `bellows gc [--local] [--dry-run]` | Evict least recently used records and their unreferenced blobs to a storage budget |
-| `bellows has [--local] <action_key>...` | Print the action keys whose outputs the cache holds now, read-only (no use recorded, no file time changed): the local L1 store, then the server for what L1 lacks; with `--local`, the daemonless store |
+| `bellows has [--local] <static_key>:<action_key>...` | Print the pairs whose outputs the cache holds now, read-only (no use recorded, no file time changed, no store scan): the local L1 store, then the server for what L1 lacks; with `--local`, the daemonless store. A bare action key is an error (exit 2) |
 | `bellows sweep <target>... [--dry-run]` | Delete compiled units Cargo has superseded, and stale incremental sessions, from target directories |
 | `bellowsd` | Run the durable HTTP CAS/action-cache service |
 

@@ -2870,10 +2870,16 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
     let keys = wrapped
         .iter()
         .filter(|event| event.kind == "store")
-        .filter_map(|event| event.action_key.clone())
+        .filter_map(|event| {
+            Some(format!(
+                "{}:{}",
+                event.static_key.as_ref()?,
+                event.action_key.as_ref()?
+            ))
+        })
         .collect::<Vec<_>>();
     assert_eq!(keys.len(), 2, "{wrapped:#?}");
-    let absent = "0".repeat(64);
+    let absent = format!("{}:{}", "0".repeat(64), "1".repeat(64));
     let journal = f
         .cache
         .join(format!("store-v{PROTOCOL_VERSION}"))
@@ -2903,6 +2909,19 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
         journal_before,
         "asking recorded a use"
     );
+
+    // A bare action key is a usage error, exit 2, whatever the store holds.
+    let action_key = keys[0].split_once(':').unwrap().1;
+    let bare = f
+        .command(BELLOWS)
+        .args(["has", "--local", "--cache-dir"])
+        .arg(&f.cache)
+        .arg(action_key)
+        .output()
+        .unwrap();
+    assert_eq!(bare.status.code(), Some(2), "{}", stderr(&bare));
+    assert!(stderr(&bare).contains("<static_key>:<action_key>"));
+    assert!(bare.stdout.is_empty());
 
     // After a collection evicts everything, nothing is held, and that is not
     // an error.

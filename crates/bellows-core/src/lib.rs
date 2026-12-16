@@ -517,17 +517,46 @@ pub struct ServerStats {
     pub archives: u64,
 }
 
-/// Body of `POST /v1/held-actions`: which of these compiler action keys does
-/// the server hold the outputs of now? Read-only: it never records a use.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct HeldActionsRequest {
-    pub action_keys: Vec<String>,
+/// One compiler action: its static key (which names the record that lists it)
+/// and its action key. Printed and parsed as `<static_key>:<action_key>`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActionPair {
+    pub static_key: String,
+    pub action_key: String,
 }
 
-/// The keys of a [`HeldActionsRequest`] whose outputs the server holds.
+impl ActionPair {
+    /// Parses `<static_key>:<action_key>`: both lowercase 64-digit keys.
+    pub fn parse(text: &str) -> Result<Self> {
+        let Some((static_key, action_key)) = text.split_once(':') else {
+            bail!("{text:?} is not a pair: write <static_key>:<action_key>")
+        };
+        validate_content_key(static_key).with_context(|| format!("static key of {text:?}"))?;
+        validate_content_key(action_key).with_context(|| format!("action key of {text:?}"))?;
+        Ok(Self {
+            static_key: static_key.to_owned(),
+            action_key: action_key.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for ActionPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.static_key, self.action_key)
+    }
+}
+
+/// Body of `POST /v1/held-actions`: which of these actions does the server
+/// hold the outputs of now? Read-only: it never records a use.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldActionsRequest {
+    pub actions: Vec<ActionPair>,
+}
+
+/// The actions of a [`HeldActionsRequest`] whose outputs the server holds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HeldActionsResponse {
-    pub held: Vec<String>,
+    pub held: Vec<ActionPair>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
