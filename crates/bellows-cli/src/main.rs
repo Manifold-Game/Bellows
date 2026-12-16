@@ -2166,8 +2166,42 @@ impl std::fmt::Display for NotStored {
 
 impl std::error::Error for NotStored {}
 
+/// This process's unit hash, set once by the rustc wrapper. A wrapper process
+/// serves one rustc invocation, so every event it records carries the same
+/// value. Other processes (a build-script run, the CLI) leave it unset.
+static UNIT_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The unit hash of a rustc invocation's arguments: `-C extra-filename` with
+/// its leading `-` removed, else `-C metadata`, else `None`. Event output
+/// only: it never reaches a key.
+fn unit_hash_of(args: &[String]) -> Option<String> {
+    let nonempty = |value: String| (!value.is_empty()).then_some(value);
+    codegen_value(args, "extra-filename")
+        .map(|value| value.strip_prefix('-').unwrap_or(&value).to_owned())
+        .and_then(nonempty)
+        .or_else(|| codegen_value(args, "metadata").and_then(nonempty))
+}
+
+/// Record this process's unit hash from the wrapper's raw arguments (the real
+/// compiler first). Response files are expanded when they can be read. Only the
+/// first call sets it.
+fn set_unit_hash(raw: &[OsString]) {
+    let args = raw
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.to_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let args = expand_response_files(args.clone()).unwrap_or(args);
+    let _ = UNIT_HASH.set(unit_hash_of(&args));
+}
+
+fn unit_hash() -> Option<String> {
+    UNIT_HASH.get().cloned().flatten()
+}
+
 fn rustc_wrapper(raw: &[OsString]) -> Result<ExitStatus> {
     let started = Instant::now();
+    set_unit_hash(raw);
     if let Some((out_dir, unit_file)) = build_script_unit(raw) {
         build_script::remove_launcher(&out_dir, &unit_file);
     }
@@ -5509,6 +5543,7 @@ fn record_event_duration(
         session_id: env::var("BELLOWS_SESSION_ID").ok(),
         workspace: env::var("BELLOWS_WORKSPACE").ok(),
         duration_ms,
+        unit_hash: unit_hash(),
     };
     if let Err(error) = diagnostics::append(&event_log_path(), &event) {
         eprintln!("Bellows diagnostics unavailable: {error:#}");

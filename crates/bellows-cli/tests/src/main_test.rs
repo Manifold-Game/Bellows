@@ -1946,3 +1946,135 @@ fn only_build_script_keys_keep_cargos_network_settings() {
         );
     }
 }
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+#[test]
+fn unit_hash_is_extra_filename_without_its_dash() {
+    for args in [
+        strings(&["-C", "metadata=aaaa", "-C", "extra-filename=-0123abcd"]),
+        strings(&["-Cmetadata=aaaa", "-Cextra-filename=-0123abcd"]),
+    ] {
+        assert_eq!(unit_hash_of(&args).as_deref(), Some("0123abcd"), "{args:?}");
+    }
+}
+
+#[test]
+fn unit_hash_falls_back_to_metadata_then_to_none() {
+    assert_eq!(
+        unit_hash_of(&strings(&["--crate-name", "x", "-C", "metadata=feed42"])).as_deref(),
+        Some("feed42")
+    );
+    // An empty extra-filename names no unit; metadata answers instead.
+    assert_eq!(
+        unit_hash_of(&strings(&["-C", "extra-filename=", "-Cmetadata=feed42"])).as_deref(),
+        Some("feed42")
+    );
+    assert_eq!(unit_hash_of(&strings(&["--crate-name", "x", "-O"])), None);
+}
+
+fn sample_event(unit_hash: Option<&str>) -> Event {
+    Event {
+        timestamp_ms: 7,
+        kind: "miss".into(),
+        crate_name: "fixture".into(),
+        static_key: None,
+        action_key: None,
+        detail: "test".into(),
+        reason: None,
+        session_id: None,
+        workspace: None,
+        duration_ms: None,
+        unit_hash: unit_hash.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_event_without_a_unit_hash_has_no_unit_hash_key() {
+    let json = serde_json::to_value(sample_event(None)).unwrap();
+    assert!(json.get("unit_hash").is_none(), "{json}");
+    let json = serde_json::to_value(sample_event(Some("0123abcd"))).unwrap();
+    assert_eq!(json["unit_hash"], "0123abcd");
+}
+
+#[test]
+fn events_round_trip_with_and_without_a_unit_hash_and_old_lines_still_parse() {
+    for event in [sample_event(None), sample_event(Some("0123abcd"))] {
+        let line = serde_json::to_string(&event).unwrap();
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.unit_hash, event.unit_hash);
+        assert_eq!(back.kind, event.kind);
+    }
+    // A line written before the field existed.
+    let old = r#"{"timestamp_ms":1,"kind":"hit","crate_name":"old","static_key":null,"action_key":"k","detail":"d"}"#;
+    let parsed: Event = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.unit_hash, None);
+    assert_eq!(parsed.action_key.as_deref(), Some("k"));
+}
+
+/// The re-key guard: `unit_hash` is event output only. These keys were
+/// computed from the key functions as they stood before the field existed, for
+/// invocations that carry `-C extra-filename` and `-C metadata`; if either
+/// changes, a cache key moved and every stored result would miss.
+#[test]
+fn unit_hash_never_re_keys_a_unit() {
+    let environment = BTreeMap::from([("CARGO_PKG_NAME".to_owned(), "fixture".to_owned())]);
+    let static_key = compile_static_key(
+        b"rustc 1.2.3 (fixture)",
+        DEP_INFO_FORMAT,
+        "lib",
+        &strings(&[
+            "--crate-name",
+            "fixture",
+            "--edition=2021",
+            "-C",
+            "extra-filename=-0123456789abcdef",
+            "-C",
+            "metadata=fedcba9876543210",
+        ]),
+        &environment,
+        None,
+        &[("$WORKSPACE/src/lib.rs".to_owned(), "ab".repeat(32))],
+    );
+    assert_eq!(
+        static_key,
+        "04317f0f1f2f2537bb40a9182439781ad1f3c9b067c7180411eafd81df605262"
+    );
+    assert_eq!(
+        compiler_action_key(&static_key, &[], &[], &[]),
+        "13a3583668ba40eb920c59319b56d70d8333aca07f8a8290e6ddadc8e1727e6a"
+    );
+
+    let environment = BTreeMap::from([
+        ("CARGO_PKG_NAME".to_owned(), "fixture".to_owned()),
+        ("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned()),
+    ]);
+    let static_key = compile_static_key(
+        b"rustc 1.2.3 (fixture)",
+        DEP_INFO_FORMAT,
+        "bin",
+        &strings(&[
+            "--crate-name",
+            "fixture",
+            "--edition=2021",
+            "-Cextra-filename=-0123456789abcdef",
+            "-Cmetadata=fedcba9876543210",
+        ]),
+        &environment,
+        Some("lld:abc"),
+        &[
+            ("$WORKSPACE/src/main.rs".to_owned(), "cd".repeat(32)),
+            ("$WORKSPACE/src/util.rs".to_owned(), "ef".repeat(32)),
+        ],
+    );
+    assert_eq!(
+        static_key,
+        "fca4bee7f714fbf95f66f4f15286449342934e37297511700ab5f8430506da90"
+    );
+    assert_eq!(
+        compiler_action_key(&static_key, &[], &[], &[]),
+        "2d7c03c39d5869c2f8a796d51fcec0fef33f4bdea71a7156446936a5c1b2cece"
+    );
+}

@@ -539,6 +539,7 @@ impl BuildSession {
             session_id: Some(self.id.clone()),
             workspace: Some(self.workspace.clone()),
             duration_ms,
+            unit_hash: None,
         };
         if let Err(error) = append(&self.log, &event) {
             eprintln!("Bellows diagnostics unavailable: {error:#}");

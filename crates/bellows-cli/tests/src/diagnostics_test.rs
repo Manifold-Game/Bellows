@@ -12,6 +12,7 @@ fn event(kind: &str, session: &str, detail: &str) -> Event {
         session_id: Some(session.into()),
         workspace: Some("/workspace".into()),
         duration_ms: None,
+        unit_hash: None,
     }
 }
 
