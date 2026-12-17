@@ -1946,3 +1946,368 @@ fn only_build_script_keys_keep_cargos_network_settings() {
         );
     }
 }
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+#[test]
+fn unit_hash_is_extra_filename_without_its_dash() {
+    for args in [
+        strings(&["-C", "metadata=aaaa", "-C", "extra-filename=-0123abcd"]),
+        strings(&["-Cmetadata=aaaa", "-Cextra-filename=-0123abcd"]),
+    ] {
+        assert_eq!(unit_hash_of(&args).as_deref(), Some("0123abcd"), "{args:?}");
+    }
+}
+
+#[test]
+fn without_extra_filename_there_is_no_unit_hash() {
+    // `-C metadata` alone (a local cdylib, an MSVC executable) names no
+    // unit's files, so it is never used instead.
+    assert_eq!(
+        unit_hash_of(&strings(&["--crate-name", "x", "-C", "metadata=feed42"])),
+        None
+    );
+    assert_eq!(
+        unit_hash_of(&strings(&["-Cmetadata=feed42", "--crate-type=cdylib"])),
+        None
+    );
+    // An empty extra-filename names no unit either.
+    assert_eq!(
+        unit_hash_of(&strings(&["-C", "extra-filename=", "-Cmetadata=feed42"])),
+        None
+    );
+    assert_eq!(unit_hash_of(&strings(&["-C", "extra-filename=-"])), None);
+    assert_eq!(unit_hash_of(&strings(&["--crate-name", "x", "-O"])), None);
+}
+
+fn sample_event(unit_hash: Option<&str>) -> Event {
+    Event {
+        timestamp_ms: 7,
+        kind: "miss".into(),
+        crate_name: "fixture".into(),
+        static_key: None,
+        action_key: None,
+        detail: "test".into(),
+        reason: None,
+        session_id: None,
+        workspace: None,
+        duration_ms: None,
+        unit_hash: unit_hash.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_event_without_a_unit_hash_has_no_unit_hash_key() {
+    let json = serde_json::to_value(sample_event(None)).unwrap();
+    assert!(json.get("unit_hash").is_none(), "{json}");
+    let json = serde_json::to_value(sample_event(Some("0123abcd"))).unwrap();
+    assert_eq!(json["unit_hash"], "0123abcd");
+}
+
+#[test]
+fn events_round_trip_with_and_without_a_unit_hash_and_old_lines_still_parse() {
+    for event in [sample_event(None), sample_event(Some("0123abcd"))] {
+        let line = serde_json::to_string(&event).unwrap();
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.unit_hash, event.unit_hash);
+        assert_eq!(back.kind, event.kind);
+    }
+    // A line written before the field existed.
+    let old = r#"{"timestamp_ms":1,"kind":"hit","crate_name":"old","static_key":null,"action_key":"k","detail":"d"}"#;
+    let parsed: Event = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.unit_hash, None);
+    assert_eq!(parsed.action_key.as_deref(), Some("k"));
+}
+
+/// The re-key guard: `unit_hash` is event output only. These keys were
+/// computed from the key functions as they stood before the field existed, for
+/// invocations that carry `-C extra-filename` and `-C metadata`; if either
+/// changes, a cache key moved and every stored result would miss.
+#[test]
+fn unit_hash_never_re_keys_a_unit() {
+    let environment = BTreeMap::from([("CARGO_PKG_NAME".to_owned(), "fixture".to_owned())]);
+    let static_key = compile_static_key(
+        b"rustc 1.2.3 (fixture)",
+        DEP_INFO_FORMAT,
+        "lib",
+        &strings(&[
+            "--crate-name",
+            "fixture",
+            "--edition=2021",
+            "-C",
+            "extra-filename=-0123456789abcdef",
+            "-C",
+            "metadata=fedcba9876543210",
+        ]),
+        &environment,
+        None,
+        &[("$WORKSPACE/src/lib.rs".to_owned(), "ab".repeat(32))],
+    );
+    assert_eq!(
+        static_key,
+        "04317f0f1f2f2537bb40a9182439781ad1f3c9b067c7180411eafd81df605262"
+    );
+    assert_eq!(
+        compiler_action_key(&static_key, &[], &[], &[]),
+        "13a3583668ba40eb920c59319b56d70d8333aca07f8a8290e6ddadc8e1727e6a"
+    );
+
+    let environment = BTreeMap::from([
+        ("CARGO_PKG_NAME".to_owned(), "fixture".to_owned()),
+        ("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned()),
+    ]);
+    let static_key = compile_static_key(
+        b"rustc 1.2.3 (fixture)",
+        DEP_INFO_FORMAT,
+        "bin",
+        &strings(&[
+            "--crate-name",
+            "fixture",
+            "--edition=2021",
+            "-Cextra-filename=-0123456789abcdef",
+            "-Cmetadata=fedcba9876543210",
+        ]),
+        &environment,
+        Some("lld:abc"),
+        &[
+            ("$WORKSPACE/src/main.rs".to_owned(), "cd".repeat(32)),
+            ("$WORKSPACE/src/util.rs".to_owned(), "ef".repeat(32)),
+        ],
+    );
+    assert_eq!(
+        static_key,
+        "fca4bee7f714fbf95f66f4f15286449342934e37297511700ab5f8430506da90"
+    );
+    assert_eq!(
+        compiler_action_key(&static_key, &[], &[], &[]),
+        "2d7c03c39d5869c2f8a796d51fcec0fef33f4bdea71a7156446936a5c1b2cece"
+    );
+}
+
+/// Publishes a one-output candidate named `name` into a store at `root`.
+fn publish_for_has(root: &Path, name: &str, fill: u8) -> ActionCandidate {
+    let store = Store::open(root).unwrap();
+    let payload = vec![fill; 64];
+    let digest = digest_bytes(&payload);
+    store.put_blob(&digest, &payload).unwrap();
+    let empty = digest_bytes(b"");
+    store.put_blob(&empty, b"").unwrap();
+    let static_key = digest_bytes(name.as_bytes());
+    let files = vec![FileInput {
+        path: "$WORKSPACE/src/lib.rs".into(),
+        digest: digest_bytes(name.as_bytes()),
+    }];
+    let candidate = ActionCandidate {
+        protocol: PROTOCOL_VERSION,
+        action_key: compiler_action_key(&static_key, &files, &[], &[]),
+        static_key,
+        crate_name: name.into(),
+        created_ms: 1,
+        files,
+        host_files: vec![],
+        env: vec![],
+        artifacts: vec![Artifact {
+            file_name: format!("lib{name}.rlib"),
+            digest,
+            executable: false,
+        }],
+        stdout: StreamArtifact {
+            digest: empty.clone(),
+            len: 0,
+        },
+        stderr: StreamArtifact {
+            digest: empty,
+            len: 0,
+        },
+        proc_macros: vec![],
+        pinned_checkouts: vec![],
+    };
+    store.put_candidate(candidate.clone(), 8).unwrap();
+    candidate
+}
+
+fn has_args() -> ConnectionArgs {
+    ConnectionArgs {
+        server: "http://127.0.0.1:1".into(),
+        token: None,
+    }
+}
+
+fn pair_of(candidate: &ActionCandidate) -> ActionPair {
+    ActionPair {
+        static_key: candidate.static_key.clone(),
+        action_key: candidate.action_key.clone(),
+    }
+}
+
+fn has_local(cache: &Path, pairs: &[&ActionPair]) -> Result<Vec<ActionPair>> {
+    has_command(
+        true,
+        Some(cache),
+        has_args(),
+        pairs.iter().map(|pair| (*pair).clone()).collect(),
+    )
+}
+
+fn absent_pair() -> ActionPair {
+    ActionPair {
+        static_key: digest_bytes(b"never published"),
+        action_key: digest_bytes(b"never published either"),
+    }
+}
+
+#[test]
+fn has_prints_the_held_pairs_in_the_order_given_without_repeats() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let first = pair_of(&publish_for_has(&root, "first", 1));
+    let second = pair_of(&publish_for_has(&root, "second", 2));
+    let absent = absent_pair();
+    let given = [
+        second.to_string(),
+        absent.to_string(),
+        first.to_string(),
+        second.to_string(),
+    ];
+    let ordered = distinct_action_pairs(&given).unwrap();
+    assert_eq!(ordered.len(), 3, "the repeat is dropped");
+    let held = has_command(true, Some(temp.path()), has_args(), ordered).unwrap();
+    assert_eq!(held, [second.clone(), first.clone()]);
+    // The printed form is the text that was given.
+    assert_eq!(held[0].to_string(), given[0]);
+    assert!(has_local(temp.path(), &[&absent]).unwrap().is_empty());
+}
+
+#[test]
+fn a_bare_key_is_not_a_pair() {
+    let key = digest_bytes(b"x");
+    let error = distinct_action_pairs(std::slice::from_ref(&key)).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("<static_key>:<action_key>"),
+        "{error:#}"
+    );
+    assert!(distinct_action_pairs(&[format!("{key}:nope")]).is_err());
+    assert!(distinct_action_pairs(&[format!("{}:{key}", key.to_uppercase())]).is_err());
+}
+
+#[test]
+fn has_changes_no_use_record_and_no_file_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let candidate = publish_for_has(&root, "quiet", 3);
+    let journal = root.join("access").join("journal.log");
+    let blob = Store::open(&root)
+        .unwrap()
+        .blob_path(&candidate.artifacts[0].digest)
+        .unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+    let mut files = vec![blob.clone(), journal.clone()];
+    files.push(
+        root.join("actions")
+            .join(&candidate.static_key[..2])
+            .join(format!("{}.json", candidate.static_key)),
+    );
+    for path in &files {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
+            .unwrap();
+    }
+    let observe = || {
+        files
+            .iter()
+            .map(|path| {
+                let metadata = fs::metadata(path).unwrap();
+                (
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    metadata.accessed().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = observe();
+    let lines = fs::read_to_string(&journal).unwrap().lines().count();
+    // Reading the journal above moved its own access time; observe again.
+    let before_journal_read = observe();
+    assert_eq!(
+        has_local(temp.path(), &[&pair_of(&candidate)]).unwrap(),
+        [pair_of(&candidate)]
+    );
+    let after = observe();
+    // Length and modification time never change, for any file.
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!((before.0, before.1), (after.0, after.1));
+    }
+    // The blob is not even opened, so its access time holds everywhere; the
+    // record is read with O_NOATIME on Linux.
+    assert_eq!(before[0].2, after[0].2, "blob atime");
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(before[2].2, after[2].2, "record atime");
+    }
+    // The journal is not read by `has`: its access time is what the test's own
+    // read left, and it holds no new use.
+    assert_eq!(before_journal_read[1].2, after[1].2, "journal atime");
+    assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), lines);
+}
+
+#[test]
+fn has_reads_only_the_named_record_and_a_missing_store_is_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let held = has_local(temp.path(), &[&absent_pair()]).unwrap();
+    assert!(held.is_empty());
+    assert!(
+        !temp
+            .path()
+            .join(format!("store-v{PROTOCOL_VERSION}"))
+            .exists(),
+        "asking created the store"
+    );
+    // Another record made unreadable does not matter to a pair that names a
+    // different record: no scan.
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    let wanted = publish_for_has(&root, "wanted", 5);
+    let other = publish_for_has(&root, "other", 6);
+    let record = root
+        .join("actions")
+        .join(&other.static_key[..2])
+        .join(format!("{}.json", other.static_key));
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    assert_eq!(
+        has_local(temp.path(), &[&pair_of(&wanted)]).unwrap(),
+        [pair_of(&wanted)]
+    );
+}
+
+#[test]
+fn has_fails_on_a_store_it_cannot_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(format!("store-v{PROTOCOL_VERSION}"));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("actions"), b"a file, not a directory").unwrap();
+    assert!(has_local(temp.path(), &[&absent_pair()]).is_err());
+}
+
+#[test]
+fn the_server_is_asked_only_about_pairs_l1_lacks() {
+    let temp = tempfile::tempdir().unwrap();
+    let l1 = temp.path().join(format!("l1-v{PROTOCOL_VERSION}"));
+    let held = pair_of(&publish_for_has(&l1, "local", 4));
+    let pairs = [held.clone()].into_iter().collect::<BTreeSet<_>>();
+    // With every pair found in L1 no server is needed: the unreachable one
+    // here would fail the call if it were asked.
+    let unreachable = Remote::new("http://127.0.0.1:1", None).unwrap();
+    let found = held_in(Some(&l1), Some(&unreachable), &pairs).unwrap();
+    assert_eq!(found, pairs);
+    // A pair L1 lacks goes to the server, whose failure is an error.
+    let mut more = pairs.clone();
+    more.insert(absent_pair());
+    assert!(held_in(Some(&l1), Some(&unreachable), &more).is_err());
+    // Without a server, L1 alone answers.
+    assert_eq!(held_in(Some(&l1), None, &more).unwrap(), pairs);
+}

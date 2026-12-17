@@ -9,17 +9,17 @@ use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use bellows_core::{
     ActionCandidate, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord,
-    ExecuteRequest, ExecuteResponse, GcOptions, GcReport, GcRequest, HealthResponse, LeaseRequest,
-    LeaseResponse, PROTOCOL_VERSION, PathNormalizer, PlatformIdentity, ServerStats, Store,
-    atomic_write, declared_action_key, digest_bytes, now_ms, rustup_home,
-    validate_archive_manifest, validate_candidate_manifest, validate_declared_command,
-    validate_declared_record, validate_relative_path,
+    ExecuteRequest, ExecuteResponse, GcOptions, GcReport, GcRequest, HealthResponse,
+    HeldActionsRequest, HeldActionsResponse, LeaseRequest, LeaseResponse, PROTOCOL_VERSION,
+    PathNormalizer, PlatformIdentity, ServerStats, Store, atomic_write, declared_action_key,
+    digest_bytes, now_ms, rustup_home, validate_archive_manifest, validate_candidate_manifest,
+    validate_declared_command, validate_declared_record, validate_relative_path,
 };
 use clap::Parser;
 use fs2::FileExt;
 use futures_util::StreamExt;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
@@ -225,6 +225,7 @@ async fn serve() -> Result<()> {
             "/v1/actions/{static_key}/{action_key}/used",
             post(record_use),
         )
+        .route("/v1/held-actions", post(held_actions))
         .route("/v1/declared/{key}", get(get_declared).put(put_declared))
         .route("/v1/archives/{name}", get(get_archive).put(put_archive))
         .route("/v1/execute", post(execute))
@@ -531,6 +532,44 @@ async fn record_use(
             .record_use(&static_key, &action_key)
             .map_err(internal)?;
         Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(internal)?
+}
+
+/// The most actions one `held-actions` request may ask about.
+const MAX_HELD_ACTIONS: usize = 100_000;
+
+/// Which of the given `(static key, action key)` pairs this server holds the
+/// outputs of now. Each pair reads only its own static key's record. It only
+/// reads: it records no use (so a collection's last-use order is not
+/// refreshed by asking), takes no write lock, refreshes no blob's time, and
+/// opens no blob.
+async fn held_actions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<HeldActionsRequest>,
+) -> ApiResult<Json<HeldActionsResponse>> {
+    authorize(&state, &headers)?;
+    if request.actions.len() > MAX_HELD_ACTIONS {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_HELD_ACTIONS} actions per request"),
+        ));
+    }
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        for pair in &request.actions {
+            for key in [&pair.static_key, &pair.action_key] {
+                bellows_core::validate_content_key(key)
+                    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
+            }
+        }
+        let pairs = request.actions.into_iter().collect::<BTreeSet<_>>();
+        let held = store.holds_actions(&pairs).map_err(internal)?;
+        Ok(Json(HeldActionsResponse {
+            held: held.into_iter().collect(),
+        }))
     })
     .await
     .map_err(internal)?

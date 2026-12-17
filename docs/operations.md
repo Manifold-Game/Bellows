@@ -154,6 +154,26 @@ rereads and rehashes every blob it names, off the async workers.
 
 Use `bellows stats` for blob bytes, record counts, candidates, and leases.
 
+`bellows has <static_key>:<action_key>...` prints the pairs whose outputs the
+cache holds now, and only reads: it records no use (an entry's place in the
+least-recently-used order is not refreshed by asking), writes nothing and
+changes no file time. Events carry both keys (`static_key`, `action_key`). Each
+pair reads only its own record, `actions/<shard>/<static_key>.json`; nothing is
+scanned, so a bare action key is a usage error (exit 2). A pair is held when
+that record is valid, lists the action key, and every blob the action names is
+present by stat (blobs are not opened or re-hashed; a malformed record counts
+as absent and is left unquarantined). Held pairs print one per line as
+`<static_key>:<action_key>`, in the order given, without repeats; the exit
+status is 0 whether or not any is held. In server mode it asks this host's L1
+store (`$BELLOWS_STATE_DIR/l1-v<N>`, else `./.bellows/l1-v<N>`; skipped with
+`BELLOWS_L1=0`), then the server, with one `POST /v1/held-actions`
+(`{"actions": [{"static_key": "...", "action_key": "..."}]}` answered by
+`{"held": [...]}` in the same shape, at most 100,000 entries) for the pairs L1
+lacks; the server takes no write lock and touches no blob. `--local` (or
+`BELLOWS_LOCAL_ONLY=1`) asks the daemonless store (`<cache dir>/store-v<N>`)
+instead and never the server. A store that cannot be read, or an unreachable
+server (or one older than the endpoint), is an error; an absent pair is not.
+
 Collection is least recently used. Every publication and every reuse appends
 one line to the store's access journal (`access/`); clients report reuse with
 `POST /v1/actions/{static}/{action}/used`, best effort. A candidate's last use

@@ -2827,6 +2827,372 @@ fn collection_dry_runs_change_nothing_and_reuse_is_journaled() {
 }
 
 #[test]
+fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
+    let f = Fixture::new(
+        "pub fn value() -> u32 { 42 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    f.build();
+    let recorded = events(&f);
+    let wrapped = recorded
+        .iter()
+        .filter(|event| event.crate_name == "fixture")
+        .collect::<Vec<_>>();
+    assert!(!wrapped.is_empty());
+    // Every event of a wrapped compile names its unit: the hash in the
+    // library's file name under target/release/deps. Cargo gives an MSVC
+    // executable no `-C extra-filename`, so there only the library's do.
+    if !cfg!(all(windows, target_env = "msvc")) {
+        assert!(
+            wrapped.iter().all(|event| event.unit_hash.is_some()),
+            "{wrapped:#?}"
+        );
+    }
+    let library_hashes = fs::read_dir(f.workspace.join("target/release/deps"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let stem = name.strip_prefix("libfixture-")?;
+            Some(stem.strip_suffix(".rlib")?.to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(library_hashes.len(), 1, "{library_hashes:?}");
+    assert!(
+        wrapped
+            .iter()
+            .any(|event| event.unit_hash.as_deref() == Some(library_hashes[0].as_str()))
+    );
+    // And every hash names the unit's fingerprint folder on this toolchain.
+    for (event, hash) in wrapped
+        .iter()
+        .filter_map(|event| Some((event, event.unit_hash.as_deref()?)))
+    {
+        let folder = f
+            .workspace
+            .join(format!("target/release/.fingerprint/fixture-{hash}"));
+        assert!(folder.is_dir(), "no {} for {event:#?}", folder.display());
+    }
+    // Session events carry none.
+    assert!(
+        recorded
+            .iter()
+            .filter(|event| event.crate_name == "build")
+            .all(|event| event.unit_hash.is_none())
+    );
+
+    let keys = wrapped
+        .iter()
+        .filter(|event| event.kind == "store")
+        .filter_map(|event| {
+            Some(format!(
+                "{}:{}",
+                event.static_key.as_ref()?,
+                event.action_key.as_ref()?
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2, "{wrapped:#?}");
+    let absent = format!("{}:{}", "0".repeat(64), "1".repeat(64));
+    let journal = f
+        .cache
+        .join(format!("store-v{PROTOCOL_VERSION}"))
+        .join("access")
+        .join("journal.log");
+    let journal_before = fs::read(&journal).unwrap();
+    let has = |keys: &[&str]| -> Vec<String> {
+        let output = checked(
+            f.command(BELLOWS)
+                .args(["has", "--local", "--cache-dir"])
+                .arg(&f.cache)
+                .args(keys),
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        has(&[&absent, &keys[1], &keys[0]]),
+        [keys[1].clone(), keys[0].clone()]
+    );
+    assert!(has(&[&absent]).is_empty());
+    // The wrappers' BELLOWS_LOCAL_ONLY=1 without --local answers for the
+    // same store: the state directory `bellows local` gave them.
+    let wrapper_side = checked(
+        f.command(BELLOWS)
+            .env("BELLOWS_LOCAL_ONLY", "1")
+            .env("BELLOWS_STATE_DIR", &f.cache)
+            .args(["has", &keys[0], &absent]),
+    );
+    assert_eq!(
+        String::from_utf8(wrapper_side.stdout).unwrap(),
+        format!("{}\n", keys[0])
+    );
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        journal_before,
+        "asking recorded a use"
+    );
+
+    // A bare action key is a usage error, exit 2, whatever the store holds.
+    let action_key = keys[0].split_once(':').unwrap().1;
+    let bare = f
+        .command(BELLOWS)
+        .args(["has", "--local", "--cache-dir"])
+        .arg(&f.cache)
+        .arg(action_key)
+        .output()
+        .unwrap();
+    assert_eq!(bare.status.code(), Some(2), "{}", stderr(&bare));
+    assert!(stderr(&bare).contains("<static_key>:<action_key>"));
+    assert!(bare.stdout.is_empty());
+
+    // After a collection evicts everything, nothing is held, and that is not
+    // an error.
+    checked(
+        f.command(BELLOWS)
+            .args(["gc", "--local", "--cache-dir"])
+            .arg(&f.cache)
+            .args(["--max-mb", "0"]),
+    );
+    assert!(has(&[&keys[0], &keys[1]]).is_empty());
+}
+
+/// A process killed when the test ends, pass or fail.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `bellowsd`, built beside `bellows` by `cargo test --workspace` (as CI and
+/// the build host run it), serving `data` on a free port.
+fn start_bellowsd(data: &Path) -> (Killed, String) {
+    use std::net::{TcpListener, TcpStream};
+    let program =
+        Path::new(BELLOWS).with_file_name(format!("bellowsd{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        program.is_file(),
+        "{} is not built: run the tests with `cargo test --workspace`",
+        program.display()
+    );
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let daemon = Killed(
+        Command::new(program)
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .arg("--data-dir")
+            .arg(data)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bellowsd never listened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    (daemon, format!("http://127.0.0.1:{port}"))
+}
+
+/// A server that answers every request, read whole, with `status` and no
+/// body: a bellowsd from before `/v1/held-actions`.
+fn answer_every_request_with(status: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// `bellows has` against a real bellowsd: a build through the server stores
+/// its results there, and with L1 off `has` asks the server, which lists them
+/// in the order given and leaves out an absent pair. With L1 on but empty,
+/// the server answers for what L1 lacks. A server without the endpoint (404
+/// or 405) is an error that names the upgrade, never an empty answer.
+#[test]
+fn has_asks_a_real_server_and_names_one_that_cannot_answer() {
+    let f = Fixture::new(
+        "pub fn value() -> u32 { 42 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    let (_daemon, server) = start_bellowsd(&f.temp.path().join("server"));
+    let events = f.temp.path().join("events.jsonl");
+    checked(
+        f.command(BELLOWS)
+            .env("BELLOWS_L1", "0")
+            .env("BELLOWS_STATE_DIR", f.temp.path().join("state"))
+            .env("BELLOWS_EVENT_LOG", &events)
+            .args([
+                "run",
+                "--server",
+                &server,
+                "--",
+                "cargo",
+                "build",
+                "--release",
+                "--offline",
+            ]),
+    );
+    let keys = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<bellows_core::Event>(line).unwrap())
+        .filter(|event| event.crate_name == "fixture" && event.kind == "store")
+        .filter_map(|event| Some(format!("{}:{}", event.static_key?, event.action_key?)))
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let absent = format!("{}:{}", "0".repeat(64), "1".repeat(64));
+    let has = |l1: &str, url: &str| {
+        f.command(BELLOWS)
+            .env("BELLOWS_L1", l1)
+            .env("BELLOWS_STATE_DIR", f.temp.path().join("empty-state"))
+            .args(["has", "--server", url, &keys[1], &absent, &keys[0]])
+            .output()
+            .unwrap()
+    };
+    let expected = format!("{}\n{}\n", keys[1], keys[0]);
+    for l1 in ["0", "1"] {
+        let answer = has(l1, &server);
+        assert!(answer.status.success(), "{}", stderr(&answer));
+        assert_eq!(
+            String::from_utf8(answer.stdout).unwrap(),
+            expected,
+            "BELLOWS_L1={l1}"
+        );
+    }
+    for status in ["404 Not Found", "405 Method Not Allowed"] {
+        let old = has("0", &answer_every_request_with(status));
+        assert!(!old.status.success(), "{status}");
+        assert!(old.stdout.is_empty(), "{status}");
+        assert!(
+            stderr(&old).contains("does not answer /v1/held-actions: upgrade bellowsd"),
+            "{}",
+            stderr(&old)
+        );
+    }
+}
+
+/// The file names of what the local store recorded for `event`'s action.
+fn stored_outputs(f: &Fixture, event: &bellows_core::Event) -> Vec<String> {
+    let static_key = event.static_key.as_deref().unwrap();
+    let record = f
+        .cache
+        .join(format!("store-v{PROTOCOL_VERSION}"))
+        .join("actions")
+        .join(&static_key[..2])
+        .join(format!("{static_key}.json"));
+    let index: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    index["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|candidate| candidate["action_key"].as_str() == event.action_key.as_deref())
+        .flat_map(|candidate| candidate["artifacts"].as_array().unwrap().iter())
+        .map(|artifact| artifact["file_name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Cargo gives a local cdylib no `-C extra-filename` (its output has no hash),
+/// so its events carry no unit hash. The binary beside it carries one that
+/// names its fingerprint folder, except on MSVC, where Cargo gives a local
+/// executable no extra-filename either. (The binary has a name of its own:
+/// on MSVC an unhashed `fixture.dll` and `fixture.exe` would both write
+/// `fixture.pdb`.)
+#[test]
+fn a_local_cdylib_s_events_carry_no_unit_hash() {
+    let f = Fixture::new(
+        "#[unsafe(no_mangle)] pub extern \"C\" fn value() -> u32 { 42 }",
+        "fn main() {}",
+    );
+    fs::write(
+        f.workspace.join("Cargo.toml"),
+        "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
+         [lib]\ncrate-type=[\"cdylib\"]\n\
+         [[bin]]\nname=\"fixture-bin\"\npath=\"src/main.rs\"\n[workspace]\n",
+    )
+    .unwrap();
+    f.build();
+    let release = f.workspace.join("target/release");
+    let library = format!(
+        "{}fixture{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    assert!(
+        release.join("deps").join(&library).is_file(),
+        "the cdylib's output {library} carries no hash"
+    );
+    let recorded = events(&f);
+    let stored = |crate_name: &str| {
+        recorded
+            .iter()
+            .filter(|event| event.crate_name == crate_name && event.kind == "store")
+            .collect::<Vec<_>>()
+    };
+    let (cdylib, bin) = (stored("fixture"), stored("fixture_bin"));
+    assert_eq!((cdylib.len(), bin.len()), (1, 1), "{recorded:#?}");
+    assert!(
+        stored_outputs(&f, cdylib[0]).contains(&library),
+        "{:?}",
+        stored_outputs(&f, cdylib[0])
+    );
+    assert_eq!(cdylib[0].unit_hash, None, "{:#?}", cdylib[0]);
+    if cfg!(all(windows, target_env = "msvc")) {
+        assert_eq!(bin[0].unit_hash, None, "{:#?}", bin[0]);
+    } else {
+        let hash = bin[0].unit_hash.as_deref().unwrap();
+        let folder = release.join(format!(".fingerprint/fixture-{hash}"));
+        assert!(folder.is_dir(), "no {}", folder.display());
+    }
+}
+
+#[test]
 fn a_server_lost_during_a_build_is_reported_once() {
     let f = Fixture::new(
         "pub fn value() -> u32 { 42 }",
