@@ -2912,6 +2912,18 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
         [keys[1].clone(), keys[0].clone()]
     );
     assert!(has(&[&absent]).is_empty());
+    // The wrappers' BELLOWS_LOCAL_ONLY=1 without --local answers for the
+    // same store: the state directory `bellows local` gave them.
+    let wrapper_side = checked(
+        f.command(BELLOWS)
+            .env("BELLOWS_LOCAL_ONLY", "1")
+            .env("BELLOWS_STATE_DIR", &f.cache)
+            .args(["has", &keys[0], &absent]),
+    );
+    assert_eq!(
+        String::from_utf8(wrapper_side.stdout).unwrap(),
+        format!("{}\n", keys[0])
+    );
     assert_eq!(
         fs::read(&journal).unwrap(),
         journal_before,
@@ -2940,6 +2952,165 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
             .args(["--max-mb", "0"]),
     );
     assert!(has(&[&keys[0], &keys[1]]).is_empty());
+}
+
+/// A process killed when the test ends, pass or fail.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `bellowsd`, built beside `bellows` by `cargo test --workspace` (as CI and
+/// the build host run it), serving `data` on a free port.
+fn start_bellowsd(data: &Path) -> (Killed, String) {
+    use std::net::{TcpListener, TcpStream};
+    let program =
+        Path::new(BELLOWS).with_file_name(format!("bellowsd{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        program.is_file(),
+        "{} is not built: run the tests with `cargo test --workspace`",
+        program.display()
+    );
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let daemon = Killed(
+        Command::new(program)
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .arg("--data-dir")
+            .arg(data)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bellowsd never listened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    (daemon, format!("http://127.0.0.1:{port}"))
+}
+
+/// A server that answers every request, read whole, with `status` and no
+/// body: a bellowsd from before `/v1/held-actions`.
+fn answer_every_request_with(status: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// `bellows has` against a real bellowsd: a build through the server stores
+/// its results there, and with L1 off `has` asks the server, which lists them
+/// in the order given and leaves out an absent pair. With L1 on but empty,
+/// the server answers for what L1 lacks. A server without the endpoint (404
+/// or 405) is an error that names the upgrade, never an empty answer.
+#[test]
+fn has_asks_a_real_server_and_names_one_that_cannot_answer() {
+    let f = Fixture::new(
+        "pub fn value() -> u32 { 42 }",
+        "fn main() { println!(\"{}\", fixture::value()); }",
+    );
+    let (_daemon, server) = start_bellowsd(&f.temp.path().join("server"));
+    let events = f.temp.path().join("events.jsonl");
+    checked(
+        f.command(BELLOWS)
+            .env("BELLOWS_L1", "0")
+            .env("BELLOWS_STATE_DIR", f.temp.path().join("state"))
+            .env("BELLOWS_EVENT_LOG", &events)
+            .args([
+                "run",
+                "--server",
+                &server,
+                "--",
+                "cargo",
+                "build",
+                "--release",
+                "--offline",
+            ]),
+    );
+    let keys = fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<bellows_core::Event>(line).unwrap())
+        .filter(|event| event.crate_name == "fixture" && event.kind == "store")
+        .filter_map(|event| Some(format!("{}:{}", event.static_key?, event.action_key?)))
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let absent = format!("{}:{}", "0".repeat(64), "1".repeat(64));
+    let has = |l1: &str, url: &str| {
+        f.command(BELLOWS)
+            .env("BELLOWS_L1", l1)
+            .env("BELLOWS_STATE_DIR", f.temp.path().join("empty-state"))
+            .args(["has", "--server", url, &keys[1], &absent, &keys[0]])
+            .output()
+            .unwrap()
+    };
+    let expected = format!("{}\n{}\n", keys[1], keys[0]);
+    for l1 in ["0", "1"] {
+        let answer = has(l1, &server);
+        assert!(answer.status.success(), "{}", stderr(&answer));
+        assert_eq!(
+            String::from_utf8(answer.stdout).unwrap(),
+            expected,
+            "BELLOWS_L1={l1}"
+        );
+    }
+    for status in ["404 Not Found", "405 Method Not Allowed"] {
+        let old = has("0", &answer_every_request_with(status));
+        assert!(!old.status.success(), "{status}");
+        assert!(old.stdout.is_empty(), "{status}");
+        assert!(
+            stderr(&old).contains("does not answer /v1/held-actions: upgrade bellowsd"),
+            "{}",
+            stderr(&old)
+        );
+    }
 }
 
 /// Cargo gives a local cdylib no `-C extra-filename` (its output has no hash),
