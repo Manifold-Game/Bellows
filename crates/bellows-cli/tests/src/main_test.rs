@@ -1962,16 +1962,23 @@ fn unit_hash_is_extra_filename_without_its_dash() {
 }
 
 #[test]
-fn unit_hash_falls_back_to_metadata_then_to_none() {
+fn without_extra_filename_there_is_no_unit_hash() {
+    // `-C metadata` alone (a local cdylib, an MSVC executable) names no
+    // unit's files, so it is never used instead.
     assert_eq!(
-        unit_hash_of(&strings(&["--crate-name", "x", "-C", "metadata=feed42"])).as_deref(),
-        Some("feed42")
+        unit_hash_of(&strings(&["--crate-name", "x", "-C", "metadata=feed42"])),
+        None
     );
-    // An empty extra-filename names no unit; metadata answers instead.
     assert_eq!(
-        unit_hash_of(&strings(&["-C", "extra-filename=", "-Cmetadata=feed42"])).as_deref(),
-        Some("feed42")
+        unit_hash_of(&strings(&["-Cmetadata=feed42", "--crate-type=cdylib"])),
+        None
     );
+    // An empty extra-filename names no unit either.
+    assert_eq!(
+        unit_hash_of(&strings(&["-C", "extra-filename=", "-Cmetadata=feed42"])),
+        None
+    );
+    assert_eq!(unit_hash_of(&strings(&["-C", "extra-filename=-"])), None);
     assert_eq!(unit_hash_of(&strings(&["--crate-name", "x", "-O"])), None);
 }
 

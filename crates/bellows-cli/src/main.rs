@@ -2325,14 +2325,18 @@ impl std::error::Error for NotStored {}
 static UNIT_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 /// The unit hash of a rustc invocation's arguments: `-C extra-filename` with
-/// its leading `-` removed, else `-C metadata`, else `None`. Event output
-/// only: it never reaches a key.
+/// its leading `-` removed, else `None`. Event output only: it never reaches a
+/// key.
+///
+/// Only extra-filename names the unit's files (`.fingerprint/<pkg>-<hash>`,
+/// `deps/lib<name>-<hash>.*`). Cargo leaves it out for a local dylib or cdylib
+/// and for an MSVC or emscripten executable, whose outputs carry no hash;
+/// `-C metadata` is no stand-in, as Cargo computes it apart from the unit id.
+/// Such a unit's events carry no hash, so nothing matches them to files.
 fn unit_hash_of(args: &[String]) -> Option<String> {
-    let nonempty = |value: String| (!value.is_empty()).then_some(value);
     codegen_value(args, "extra-filename")
         .map(|value| value.strip_prefix('-').unwrap_or(&value).to_owned())
-        .and_then(nonempty)
-        .or_else(|| codegen_value(args, "metadata").and_then(nonempty))
+        .filter(|value| !value.is_empty())
 }
 
 /// Record this process's unit hash from the wrapper's raw arguments (the real

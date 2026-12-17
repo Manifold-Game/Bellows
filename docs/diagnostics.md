@@ -162,14 +162,16 @@ readable. The existing `kind`, `detail`, `crate_name`, `static_key`, and
 `action_key` fields are retained.
 
 Events from a rustc wrapper process also carry an optional `unit_hash`: the
-unit's hash, which is rustc's `-C extra-filename` value without its leading `-`
-(else the `-C metadata` value). It is the `<hash>` in Cargo's
-`.fingerprint/<pkg>-<hash>` and `deps/lib<name>-<hash>.*`, so an event can be
-matched to a unit's files. Every event of one invocation carries it (`store`,
-`hit`, `l1_hit`, `single_flight`, `bypass`, `miss`, `fallback`,
-`compiler_timing`). It is absent when the invocation names neither flag, and on
-session events and build-script runs. It is event output only and never a key
-input.
+unit's hash, which is rustc's `-C extra-filename` value without its leading `-`.
+It is the `<hash>` in Cargo's `.fingerprint/<pkg>-<hash>` and
+`deps/lib<name>-<hash>.*`, so an event can be matched to a unit's files. Every
+event of one invocation carries it (`store`, `hit`, `l1_hit`, `single_flight`,
+`bypass`, `miss`, `fallback`, `compiler_timing`). It is absent when the
+invocation has no extra-filename: Cargo leaves it out for a local dylib or
+cdylib and for an MSVC or emscripten executable, whose outputs carry no hash
+(`-C metadata` is not used instead: Cargo computes it apart from the unit id,
+so it names no unit's files). It is absent on session events and build-script
+runs too. It is event output only and never a key input.
 
 `explain --summary --json` returns counts grouped by decision and reason, all
 affected crate names, and up to three example details per group. Text summaries

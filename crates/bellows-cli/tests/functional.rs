@@ -2859,6 +2859,14 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
             .iter()
             .any(|event| event.unit_hash.as_deref() == Some(library_hashes[0].as_str()))
     );
+    // And every hash names the unit's fingerprint folder on this toolchain.
+    for event in &wrapped {
+        let hash = event.unit_hash.as_deref().unwrap();
+        let folder = f
+            .workspace
+            .join(format!("target/release/.fingerprint/fixture-{hash}"));
+        assert!(folder.is_dir(), "no {} for {event:#?}", folder.display());
+    }
     // Session events carry none.
     assert!(
         recorded
@@ -2932,6 +2940,49 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
             .args(["--max-mb", "0"]),
     );
     assert!(has(&[&keys[0], &keys[1]]).is_empty());
+}
+
+/// Cargo gives a local cdylib no `-C extra-filename` (its output has no hash),
+/// so its events carry no unit hash, while the binary beside it does, and that
+/// hash names the binary's fingerprint folder.
+#[test]
+fn a_local_cdylib_s_events_carry_no_unit_hash() {
+    let f = Fixture::new(
+        "#[unsafe(no_mangle)] pub extern \"C\" fn value() -> u32 { 42 }",
+        "fn main() {}",
+    );
+    fs::write(
+        f.workspace.join("Cargo.toml"),
+        "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
+         [lib]\ncrate-type=[\"cdylib\"]\n[workspace]\n",
+    )
+    .unwrap();
+    f.build();
+    let release = f.workspace.join("target/release");
+    let unhashed = fs::read_dir(release.join("deps"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name == "libfixture.so")
+        .count();
+    assert_eq!(unhashed, 1, "the cdylib's output carries no hash");
+    let recorded = events(&f);
+    let stored = recorded
+        .iter()
+        .filter(|event| event.crate_name == "fixture" && event.kind == "store")
+        .collect::<Vec<_>>();
+    assert_eq!(stored.len(), 2, "{stored:#?}");
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|event| event.unit_hash.is_none())
+            .count(),
+        1,
+        "{stored:#?}"
+    );
+    for hash in stored.iter().filter_map(|event| event.unit_hash.as_deref()) {
+        let folder = release.join(format!(".fingerprint/fixture-{hash}"));
+        assert!(folder.is_dir(), "no {}", folder.display());
+    }
 }
 
 #[test]

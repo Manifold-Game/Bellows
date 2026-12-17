@@ -938,9 +938,11 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// The unit's hash: the compiler's `-C extra-filename` without its leading
-    /// `-`, else the `-C metadata` value. It is the `<hash>` in Cargo's
-    /// `.fingerprint/<pkg>-<hash>` and `deps/lib<name>-<hash>.*`. Event output
-    /// only: it is never an input to a key.
+    /// `-`. It is the `<hash>` in Cargo's `.fingerprint/<pkg>-<hash>` and
+    /// `deps/lib<name>-<hash>.*`. Absent when the invocation has no
+    /// extra-filename (Cargo leaves it out for a local dylib or cdylib and an
+    /// MSVC or emscripten executable). Event output only: it is never an input
+    /// to a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_hash: Option<String>,
 }
