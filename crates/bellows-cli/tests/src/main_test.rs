@@ -2183,7 +2183,7 @@ fn has_prints_the_held_pairs_in_the_order_given_without_repeats() {
 #[test]
 fn a_bare_key_is_not_a_pair() {
     let key = digest_bytes(b"x");
-    let error = distinct_action_pairs(&[key.clone()]).unwrap_err();
+    let error = distinct_action_pairs(std::slice::from_ref(&key)).unwrap_err();
     assert!(
         format!("{error:#}").contains("<static_key>:<action_key>"),
         "{error:#}"
