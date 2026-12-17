@@ -3141,7 +3141,9 @@ fn stored_outputs(f: &Fixture, event: &bellows_core::Event) -> Vec<String> {
 /// Cargo gives a local cdylib no `-C extra-filename` (its output has no hash),
 /// so its events carry no unit hash. The binary beside it carries one that
 /// names its fingerprint folder, except on MSVC, where Cargo gives a local
-/// executable no extra-filename either.
+/// executable no extra-filename either. (The binary has a name of its own:
+/// on MSVC an unhashed `fixture.dll` and `fixture.exe` would both write
+/// `fixture.pdb`.)
 #[test]
 fn a_local_cdylib_s_events_carry_no_unit_hash() {
     let f = Fixture::new(
@@ -3151,7 +3153,8 @@ fn a_local_cdylib_s_events_carry_no_unit_hash() {
     fs::write(
         f.workspace.join("Cargo.toml"),
         "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n\
-         [lib]\ncrate-type=[\"cdylib\"]\n[workspace]\n",
+         [lib]\ncrate-type=[\"cdylib\"]\n\
+         [[bin]]\nname=\"fixture-bin\"\npath=\"src/main.rs\"\n[workspace]\n",
     )
     .unwrap();
     f.build();
@@ -3166,11 +3169,19 @@ fn a_local_cdylib_s_events_carry_no_unit_hash() {
         "the cdylib's output {library} carries no hash"
     );
     let recorded = events(&f);
-    let (cdylib, bin): (Vec<_>, Vec<_>) = recorded
-        .iter()
-        .filter(|event| event.crate_name == "fixture" && event.kind == "store")
-        .partition(|event| stored_outputs(&f, event).contains(&library));
+    let stored = |crate_name: &str| {
+        recorded
+            .iter()
+            .filter(|event| event.crate_name == crate_name && event.kind == "store")
+            .collect::<Vec<_>>()
+    };
+    let (cdylib, bin) = (stored("fixture"), stored("fixture_bin"));
     assert_eq!((cdylib.len(), bin.len()), (1, 1), "{recorded:#?}");
+    assert!(
+        stored_outputs(&f, cdylib[0]).contains(&library),
+        "{:?}",
+        stored_outputs(&f, cdylib[0])
+    );
     assert_eq!(cdylib[0].unit_hash, None, "{:#?}", cdylib[0]);
     if cfg!(all(windows, target_env = "msvc")) {
         assert_eq!(bin[0].unit_hash, None, "{:#?}", bin[0]);

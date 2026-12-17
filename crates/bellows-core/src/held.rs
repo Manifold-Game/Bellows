@@ -42,7 +42,7 @@ impl Store {
         let mut held = BTreeSet::new();
         for (static_key, action_keys) in by_static {
             let path = self.action_path(static_key)?;
-            let Some(bytes) = read_record(&path)? else {
+            let Some(bytes) = read_record(&self.root, &path)? else {
                 continue;
             };
             let Ok(index) = serde_json::from_slice::<CandidateIndex>(&bytes) else {
@@ -104,16 +104,44 @@ impl Store {
 
 /// A record's bytes, without moving its access time; `None` when it is not
 /// there (never stored, or collected).
-fn read_record(path: &Path) -> Result<Option<Vec<u8>>> {
+///
+/// Not there means no record at its place in a readable store. A file where
+/// one of the record's folders under `root` belongs makes the store
+/// unreadable, an error: Linux reports that as ENOTDIR, but Windows reports it
+/// as not found, so a not-found answer is checked against the folders.
+fn read_record(root: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
     let mut file = match open_for_read(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            folders_readable(root, path)?;
+            return Ok(None);
+        }
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
     Ok(Some(bytes))
+}
+
+/// An error when a folder between `root` and `path` exists but is not a
+/// directory, or cannot be inspected. The nearest existing folder decides;
+/// folders missing below it are a store that never held the record.
+fn folders_readable(root: &Path, path: &Path) -> Result<()> {
+    for folder in path.ancestors().skip(1) {
+        match fs::metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => anyhow::bail!("{} is not a directory", folder.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", folder.display()));
+            }
+        }
+        if folder == root {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
