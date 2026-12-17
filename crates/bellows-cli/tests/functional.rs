@@ -2840,11 +2840,14 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
         .collect::<Vec<_>>();
     assert!(!wrapped.is_empty());
     // Every event of a wrapped compile names its unit: the hash in the
-    // library's file name under target/release/deps.
-    assert!(
-        wrapped.iter().all(|event| event.unit_hash.is_some()),
-        "{wrapped:#?}"
-    );
+    // library's file name under target/release/deps. Cargo gives an MSVC
+    // executable no `-C extra-filename`, so there only the library's do.
+    if !cfg!(all(windows, target_env = "msvc")) {
+        assert!(
+            wrapped.iter().all(|event| event.unit_hash.is_some()),
+            "{wrapped:#?}"
+        );
+    }
     let library_hashes = fs::read_dir(f.workspace.join("target/release/deps"))
         .unwrap()
         .filter_map(|entry| {
@@ -2860,8 +2863,10 @@ fn has_lists_what_the_local_store_holds_and_events_name_their_unit() {
             .any(|event| event.unit_hash.as_deref() == Some(library_hashes[0].as_str()))
     );
     // And every hash names the unit's fingerprint folder on this toolchain.
-    for event in &wrapped {
-        let hash = event.unit_hash.as_deref().unwrap();
+    for (event, hash) in wrapped
+        .iter()
+        .filter_map(|event| Some((event, event.unit_hash.as_deref()?)))
+    {
         let folder = f
             .workspace
             .join(format!("target/release/.fingerprint/fixture-{hash}"));
@@ -3113,9 +3118,30 @@ fn has_asks_a_real_server_and_names_one_that_cannot_answer() {
     }
 }
 
+/// The file names of what the local store recorded for `event`'s action.
+fn stored_outputs(f: &Fixture, event: &bellows_core::Event) -> Vec<String> {
+    let static_key = event.static_key.as_deref().unwrap();
+    let record = f
+        .cache
+        .join(format!("store-v{PROTOCOL_VERSION}"))
+        .join("actions")
+        .join(&static_key[..2])
+        .join(format!("{static_key}.json"));
+    let index: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    index["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|candidate| candidate["action_key"].as_str() == event.action_key.as_deref())
+        .flat_map(|candidate| candidate["artifacts"].as_array().unwrap().iter())
+        .map(|artifact| artifact["file_name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 /// Cargo gives a local cdylib no `-C extra-filename` (its output has no hash),
-/// so its events carry no unit hash, while the binary beside it does, and that
-/// hash names the binary's fingerprint folder.
+/// so its events carry no unit hash. The binary beside it carries one that
+/// names its fingerprint folder, except on MSVC, where Cargo gives a local
+/// executable no extra-filename either.
 #[test]
 fn a_local_cdylib_s_events_carry_no_unit_hash() {
     let f = Fixture::new(
@@ -3130,27 +3156,26 @@ fn a_local_cdylib_s_events_carry_no_unit_hash() {
     .unwrap();
     f.build();
     let release = f.workspace.join("target/release");
-    let unhashed = fs::read_dir(release.join("deps"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name == "libfixture.so")
-        .count();
-    assert_eq!(unhashed, 1, "the cdylib's output carries no hash");
+    let library = format!(
+        "{}fixture{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    assert!(
+        release.join("deps").join(&library).is_file(),
+        "the cdylib's output {library} carries no hash"
+    );
     let recorded = events(&f);
-    let stored = recorded
+    let (cdylib, bin): (Vec<_>, Vec<_>) = recorded
         .iter()
         .filter(|event| event.crate_name == "fixture" && event.kind == "store")
-        .collect::<Vec<_>>();
-    assert_eq!(stored.len(), 2, "{stored:#?}");
-    assert_eq!(
-        stored
-            .iter()
-            .filter(|event| event.unit_hash.is_none())
-            .count(),
-        1,
-        "{stored:#?}"
-    );
-    for hash in stored.iter().filter_map(|event| event.unit_hash.as_deref()) {
+        .partition(|event| stored_outputs(&f, event).contains(&library));
+    assert_eq!((cdylib.len(), bin.len()), (1, 1), "{recorded:#?}");
+    assert_eq!(cdylib[0].unit_hash, None, "{:#?}", cdylib[0]);
+    if cfg!(all(windows, target_env = "msvc")) {
+        assert_eq!(bin[0].unit_hash, None, "{:#?}", bin[0]);
+    } else {
+        let hash = bin[0].unit_hash.as_deref().unwrap();
         let folder = release.join(format!(".fingerprint/fixture-{hash}"));
         assert!(folder.is_dir(), "no {}", folder.display());
     }
