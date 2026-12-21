@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bellows_core::{
-    ActionCandidate, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord, EnvInput,
-    Event, ExecuteRequest, ExecuteResponse, FileInput, GcOptions, GcReport, GcRequest,
-    HealthResponse, LeaseRequest, LeaseResponse, PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer,
-    PinnedCheckout, PlatformIdentity, ServerStats, Store, StreamArtifact, atomic_write,
-    compiler_action_key, declared_action_key, digest_bytes, now_ms, parse_dep_info, rustup_home,
-    sync_parent, temp_sibling, tree_digest, validate_archive_manifest, validate_candidate_manifest,
-    validate_declared_command, validate_declared_record, validate_relative_path,
+    ActionCandidate, ActionPair, ArchiveManifest, Artifact, CandidateIndex, DeclaredActionRecord,
+    EnvInput, Event, ExecuteRequest, ExecuteResponse, FileInput, GcOptions, GcReport, GcRequest,
+    HealthResponse, HeldActionsRequest, HeldActionsResponse, LeaseRequest, LeaseResponse,
+    PIN_PREFIX, PROTOCOL_VERSION, PathNormalizer, PinnedCheckout, PlatformIdentity, ServerStats,
+    Store, StreamArtifact, atomic_write, compiler_action_key, declared_action_key, digest_bytes,
+    now_ms, parse_dep_info, rustup_home, sync_parent, temp_sibling, tree_digest,
+    validate_archive_manifest, validate_candidate_manifest, validate_declared_command,
+    validate_declared_record, validate_relative_path,
 };
 use clap::{Args, Parser, Subcommand};
 use reqwest::StatusCode;
@@ -208,6 +209,40 @@ enum Commands {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
+    /// Print the given `<static_key>:<action_key>` pairs whose outputs the
+    /// cache holds now.
+    ///
+    /// Read-only: it records no use (an entry's place in least-recently-used
+    /// collection is untouched), writes no index and changes no file's
+    /// modification or access time. Each pair reads only its own record
+    /// (`actions/<shard>/<static_key>.json`); the store is never scanned, so a
+    /// bare action key is a usage error (exit 2). Answers for the stores a
+    /// restore reads, in the order it reads them. In server mode (the default)
+    /// those are this checkout's local L1 store (`<state dir>/l1-v<protocol>`,
+    /// where the state dir is BELLOWS_STATE_DIR or `./.bellows`; skipped when
+    /// BELLOWS_L1=0), then the server for the pairs L1 lacks (BELLOWS_SERVER,
+    /// BELLOWS_AUTH_TOKEN or --server, --token; an unreachable server, or one
+    /// without /v1/held-actions, is an error). With --local (or
+    /// BELLOWS_LOCAL_ONLY=1) it answers for the daemonless store
+    /// (`<cache dir>/store-v<protocol>`) only. A pair is held when that record
+    /// is valid, lists the action key, and every blob the action names is
+    /// present (checked by stat, not re-hashed). Prints each held pair on its
+    /// own line as `<static_key>:<action_key>`, in the order given, without
+    /// repeats; exits 0 whether or not any is held.
+    Has {
+        /// Answer for the daemonless local store only, as `bellows local` uses.
+        #[arg(long)]
+        local: bool,
+        /// With --local: the cache directory (as for `bellows local`).
+        #[arg(long, requires = "local")]
+        cache_dir: Option<PathBuf>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
+        /// `<static_key>:<action_key>` pairs, each key 64 lowercase hex
+        /// digits; events carry both as `static_key` and `action_key`.
+        #[arg(required = true, value_name = "STATIC_KEY:ACTION_KEY")]
+        actions: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -405,6 +440,30 @@ fn run_cli() -> Result<i32> {
             run_sweep(&targets, grace_hours, dry_run, verbose, json)?;
             Ok(0)
         }
+        Commands::Has {
+            local,
+            cache_dir,
+            connection,
+            actions,
+        } => {
+            let ordered = match distinct_action_pairs(&actions) {
+                Ok(ordered) => ordered,
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        terminal::error(terminal::stderr_color(), &format!("{error:#}"))
+                    );
+                    return Ok(2);
+                }
+            };
+            let held = has_command(local, cache_dir.as_deref(), connection, ordered)?;
+            let mut out = std::io::stdout().lock();
+            for pair in held {
+                writeln!(out, "{pair}")?;
+            }
+            out.flush()?;
+            Ok(0)
+        }
         Commands::Gc {
             max_mb,
             dry_run,
@@ -453,6 +512,78 @@ fn run_cli() -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// The given `<static_key>:<action_key>` pairs, valid and without repeats, in
+/// the order given. A bare key, or a malformed half, is an error.
+fn distinct_action_pairs(given: &[String]) -> Result<Vec<ActionPair>> {
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for text in given {
+        let pair = ActionPair::parse(text)?;
+        if seen.insert(pair.clone()) {
+            ordered.push(pair);
+        }
+    }
+    Ok(ordered)
+}
+
+/// The pairs, in the order given, whose outputs the stores a restore reads
+/// hold now (see `bellows has`). Each pair reads only its own static key's
+/// record. Stores are only read: nothing is recorded, created or touched.
+fn has_command(
+    local: bool,
+    cache_dir: Option<&Path>,
+    connection: ConnectionArgs,
+    ordered: Vec<ActionPair>,
+) -> Result<Vec<ActionPair>> {
+    let pairs = ordered.iter().cloned().collect::<BTreeSet<_>>();
+    let wrapper_local = env::var("BELLOWS_LOCAL_ONLY").as_deref() == Ok("1");
+    let held = if local || wrapper_local {
+        // `--local` is `bellows local`'s store; with only the wrappers'
+        // BELLOWS_LOCAL_ONLY=1 set it is the checkout's state directory.
+        let state = if !local && cache_dir.is_none() {
+            state_dir(&env::current_dir()?.canonicalize()?)
+        } else {
+            local_state_dir(cache_dir)?
+        };
+        let root = state.join(format!("store-v{PROTOCOL_VERSION}"));
+        Store::holds_actions_at(&root, &pairs)
+            .with_context(|| format!("read local store {}", root.display()))?
+    } else {
+        let l1 = if env::var("BELLOWS_L1").as_deref() == Ok("0") {
+            None
+        } else {
+            let workspace = env::current_dir()?.canonicalize()?;
+            Some(state_dir(&workspace).join(format!("l1-v{PROTOCOL_VERSION}")))
+        };
+        let remote = Remote::new(&connection.server, connection.token)?;
+        held_in(l1.as_deref(), Some(&remote), &pairs)?
+    };
+    Ok(ordered
+        .into_iter()
+        .filter(|pair| held.contains(pair))
+        .collect())
+}
+
+/// The pairs the L1 store holds, plus those of the rest the server holds. The
+/// server is asked only about pairs L1 lacks, as a restore consults it only
+/// after L1 misses.
+fn held_in(
+    l1: Option<&Path>,
+    remote: Option<&Remote>,
+    pairs: &BTreeSet<ActionPair>,
+) -> Result<BTreeSet<ActionPair>> {
+    let mut held = match l1 {
+        Some(root) => Store::holds_actions_at(root, pairs)
+            .with_context(|| format!("read L1 store {}", root.display()))?,
+        None => BTreeSet::new(),
+    };
+    let rest = pairs.difference(&held).cloned().collect::<BTreeSet<_>>();
+    if let (Some(remote), false) = (remote, rest.is_empty()) {
+        held.extend(remote.held_actions(&rest)?);
+    }
+    Ok(held)
 }
 
 /// Opens a store directory for collection. A directory a running server owns
@@ -1597,6 +1728,28 @@ impl Remote {
             .send();
     }
 
+    /// Which of `pairs` the server holds the outputs of now. Read-only on the
+    /// server: it records no use.
+    fn held_actions(&self, pairs: &BTreeSet<ActionPair>) -> Result<BTreeSet<ActionPair>> {
+        let response = self
+            .auth(self.client.post(format!("{}/v1/held-actions", self.base)))
+            .json(&HeldActionsRequest {
+                actions: pairs.iter().cloned().collect(),
+            })
+            .send()?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            bail!(
+                "{} does not answer /v1/held-actions: upgrade bellowsd, or use `bellows has --local`",
+                self.base
+            )
+        }
+        let held: HeldActionsResponse = response.error_for_status()?.json()?;
+        Ok(held.held.into_iter().collect())
+    }
+
     fn put_candidate(&self, candidate: &ActionCandidate) -> Result<()> {
         self.auth(self.client.put(format!(
             "{}/v1/actions/{}/{}",
@@ -2166,8 +2319,46 @@ impl std::fmt::Display for NotStored {
 
 impl std::error::Error for NotStored {}
 
+/// This process's unit hash, set once by the rustc wrapper. A wrapper process
+/// serves one rustc invocation, so every event it records carries the same
+/// value. Other processes (a build-script run, the CLI) leave it unset.
+static UNIT_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The unit hash of a rustc invocation's arguments: `-C extra-filename` with
+/// its leading `-` removed, else `None`. Event output only: it never reaches a
+/// key.
+///
+/// Only extra-filename names the unit's files (`.fingerprint/<pkg>-<hash>`,
+/// `deps/lib<name>-<hash>.*`). Cargo leaves it out for a local dylib or cdylib
+/// and for an MSVC or emscripten executable, whose outputs carry no hash;
+/// `-C metadata` is no stand-in, as Cargo computes it apart from the unit id.
+/// Such a unit's events carry no hash, so nothing matches them to files.
+fn unit_hash_of(args: &[String]) -> Option<String> {
+    codegen_value(args, "extra-filename")
+        .map(|value| value.strip_prefix('-').unwrap_or(&value).to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Record this process's unit hash from the wrapper's raw arguments (the real
+/// compiler first). Response files are expanded when they can be read. Only the
+/// first call sets it.
+fn set_unit_hash(raw: &[OsString]) {
+    let args = raw
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.to_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let args = expand_response_files(args.clone()).unwrap_or(args);
+    let _ = UNIT_HASH.set(unit_hash_of(&args));
+}
+
+fn unit_hash() -> Option<String> {
+    UNIT_HASH.get().cloned().flatten()
+}
+
 fn rustc_wrapper(raw: &[OsString]) -> Result<ExitStatus> {
     let started = Instant::now();
+    set_unit_hash(raw);
     if let Some((out_dir, unit_file)) = build_script_unit(raw) {
         build_script::remove_launcher(&out_dir, &unit_file);
     }
@@ -5509,6 +5700,7 @@ fn record_event_duration(
         session_id: env::var("BELLOWS_SESSION_ID").ok(),
         workspace: env::var("BELLOWS_WORKSPACE").ok(),
         duration_ms,
+        unit_hash: unit_hash(),
     };
     if let Err(error) = diagnostics::append(&event_log_path(), &event) {
         eprintln!("Bellows diagnostics unavailable: {error:#}");

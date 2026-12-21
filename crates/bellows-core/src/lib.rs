@@ -1,6 +1,7 @@
 pub mod clone;
 pub mod execution;
 mod gc;
+mod held;
 
 pub use clone::{CopyMethod, clone_or_copy};
 pub use gc::GcOptions;
@@ -516,6 +517,48 @@ pub struct ServerStats {
     pub archives: u64,
 }
 
+/// One compiler action: its static key (which names the record that lists it)
+/// and its action key. Printed and parsed as `<static_key>:<action_key>`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActionPair {
+    pub static_key: String,
+    pub action_key: String,
+}
+
+impl ActionPair {
+    /// Parses `<static_key>:<action_key>`: both lowercase 64-digit keys.
+    pub fn parse(text: &str) -> Result<Self> {
+        let Some((static_key, action_key)) = text.split_once(':') else {
+            bail!("{text:?} is not a pair: write <static_key>:<action_key>")
+        };
+        validate_content_key(static_key).with_context(|| format!("static key of {text:?}"))?;
+        validate_content_key(action_key).with_context(|| format!("action key of {text:?}"))?;
+        Ok(Self {
+            static_key: static_key.to_owned(),
+            action_key: action_key.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for ActionPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.static_key, self.action_key)
+    }
+}
+
+/// Body of `POST /v1/held-actions`: which of these actions does the server
+/// hold the outputs of now? Read-only: it never records a use.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldActionsRequest {
+    pub actions: Vec<ActionPair>,
+}
+
+/// The actions of a [`HeldActionsRequest`] whose outputs the server holds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldActionsResponse {
+    pub held: Vec<ActionPair>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcReport {
     pub bytes_before: u64,
@@ -894,6 +937,14 @@ pub struct Event {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// The unit's hash: the compiler's `-C extra-filename` without its leading
+    /// `-`. It is the `<hash>` in Cargo's `.fingerprint/<pkg>-<hash>` and
+    /// `deps/lib<name>-<hash>.*`. Absent when the invocation has no
+    /// extra-filename (Cargo leaves it out for a local dylib or cdylib and an
+    /// MSVC or emscripten executable). Event output only: it is never an input
+    /// to a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_hash: Option<String>,
 }
 
 #[derive(Clone, Debug)]
