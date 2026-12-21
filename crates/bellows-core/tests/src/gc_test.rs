@@ -671,3 +671,60 @@ fn a_torn_journal_line_is_ignored() {
     let uses = read_journal(&fixture.root).unwrap();
     assert_eq!(uses.len(), 1);
 }
+
+/// Marks the blob read-only, as a hard-linked build output made read-only
+/// leaves it.
+fn make_read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn make_writable(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn a_read_only_blob_is_refreshed() {
+    let fixture = Fixture::new("touch-read-only");
+    let payload = b"read-only blob".to_vec();
+    let digest = digest_bytes(&payload);
+    fixture.store.put_blob(&digest, &payload).unwrap();
+    let path = fixture.store.blob_path(&digest).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    make_read_only(&path);
+
+    fixture.store.touch_blob(&digest).unwrap();
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    make_writable(&path);
+    assert!(
+        modified > old + Duration::from_secs(1800),
+        "the blob's time was not refreshed"
+    );
+}
+
+#[test]
+fn offering_a_read_only_blob_again_succeeds_and_keeps_it() {
+    let fixture = Fixture::new("offer-read-only");
+    let payload = b"offered twice".to_vec();
+    let digest = digest_bytes(&payload);
+    assert!(fixture.store.put_blob(&digest, &payload).unwrap());
+    let path = fixture.store.blob_path(&digest).unwrap();
+    make_read_only(&path);
+
+    let created = fixture.store.put_blob(&digest, &payload).unwrap();
+
+    make_writable(&path);
+    assert!(!created, "a present blob is kept, not replaced");
+    assert_eq!(fixture.store.read_blob(&digest).unwrap(), payload);
+}

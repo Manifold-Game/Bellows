@@ -88,10 +88,16 @@ impl Store {
 
     /// Marks an existing blob as just offered, so a collection running now
     /// keeps it for the record about to reference it.
+    ///
+    /// Needs no write permission on the blob: a store whose blobs are
+    /// read-only (a hard-linked build output that was made read-only) still
+    /// refreshes them, where opening them for writing fails.
     pub fn touch_blob(&self, digest: &str) -> Result<()> {
         let path = self.blob_path(digest)?;
-        let file = fs::OpenOptions::new().append(true).open(&path)?;
-        file.set_modified(SystemTime::now())?;
+        let file = open_for_times(&path)
+            .with_context(|| format!("open blob {digest} to refresh its time"))?;
+        file.set_modified(SystemTime::now())
+            .with_context(|| format!("refresh blob {digest}'s time"))?;
         Ok(())
     }
 
@@ -1059,6 +1065,24 @@ fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// A handle that may set `path`'s times and nothing else. On Unix the owner
+/// sets a file's times through any handle (futimens), so a read-only file
+/// opens for reading. On Windows SetFileTime needs FILE_WRITE_ATTRIBUTES,
+/// which a read-only file grants where it refuses write access to its data.
+#[cfg(unix)]
+fn open_for_times(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+#[cfg(windows)]
+fn open_for_times(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
 }
 
 #[cfg(test)]
